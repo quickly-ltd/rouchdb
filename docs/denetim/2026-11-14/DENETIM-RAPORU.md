@@ -10,7 +10,7 @@ Bu sonuç bir üretim uygunluğu onayı değildir. Varsayılan CRUD/replikasyonu
 
 Dokuz maddenin resmî CouchDB/PouchDB kaynaklarıyla tek tek değerlendirmesi [online kaynak doğrulamasındadır](ONLINE-KAYNAK-DOGRULAMASI.md). Özellikle F07 ve F09’un önceki hata gerekçeleri geri çekilmiş; F03/F04/F05/F08’in beklentileri daraltılmıştır.
 
-Uygulama kaynak kodu değiştirilmemiş, commit veya yayın yapılmamıştır. Oluşturulan dosyalar bu rapor, [ayrıntılı teknik doküman](TEKNIK-DOKUMAN.md) ve [kanıt/yeniden üretim paketi](kanitlar/README.md) ile sınırlıdır.
+Uygulama kaynak kodu değiştirilmemiş, commit veya yayın yapılmamıştır. Oluşturulan dosyalar bu rapor, [ayrıntılı teknik doküman](TEKNIK-DOKUMAN.md) ve [kanıt/yeniden üretim paketi](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/README.md) ile sınırlıdır.
 
 ## 2. Yöntem, kapsam ve güven sınırları
 
@@ -26,7 +26,7 @@ Uygulama kaynak kodu değiştirilmemiş, commit veya yayın yapılmamıştır. O
 
 ### 2.2 Kod ve indeks kapsamı
 
-Workspace `crates/*/src/**/*.rs` altında **58 kaynak dosyası / 37.469 satır**, `crates/*/tests/**/*.rs` altında **58 entegrasyon test dosyası / 29.468 satır** içerir. Kaynak satır sayısı inline testleri de içerir; gerçek production-only LOC veya coverage oranı değildir. Tüm dosyaların hash envanteri [source-manifest.json](kanitlar/source-manifest.json) içindedir. Envanterde bulunmak her satırın manuel gözden geçirildiği anlamına gelmez.
+Workspace `crates/*/src/**/*.rs` altında **58 kaynak dosyası / 37.469 satır**, `crates/*/tests/**/*.rs` altında **58 entegrasyon test dosyası / 29.468 satır** içerir. Kaynak satır sayısı inline testleri de içerir; gerçek production-only LOC veya coverage oranı değildir. Tüm dosyaların hash envanteri [source-manifest.json](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/source-manifest.json) içindedir. Envanterde bulunmak her satırın manuel gözden geçirildiği anlamına gelmez.
 
 | Alan | Yapılan inceleme | Sınır |
 |---|---|---|
@@ -87,7 +87,7 @@ HTTP handler `_deleted=true` görünce request gövdesini yazmak yerine `Databas
 {"_rev":"<güncel rev>","_deleted":true,"kind":"order","tenant":"A","deleted_at":"2026-11-14"}
 ```
 
-PUT 201 döner. Yeni revision açıkça istenerek okunduğunda RouchDB yalnız `_id`, `_rev`, `_deleted` döndürür. Aynı deneyde CouchDB `kind`, `tenant`, `deleted_at` alanlarını da korur. [RouchDB kanıtı](kanitlar/http-probes.json), [CouchDB kanıtı](kanitlar/couchdb-reference-probes.json).
+PUT 201 döner. Yeni revision açıkça istenerek okunduğunda RouchDB yalnız `_id`, `_rev`, `_deleted` döndürür. Aynı deneyde CouchDB `kind`, `tenant`, `deleted_at` alanlarını da korur. [RouchDB kanıtı](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/http-probes.json), [CouchDB kanıtı](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/couchdb-reference-probes.json).
 
 **Etki:** Silme sebebi/zamanı veya tenant gibi tombstone üzerindeki uygulama metadata'sı kaybolur. Bu alanlara dayalı changes/replication selector'ları silmeyi farklı değerlendirebilir. Tüm replikasyonlarda silmelerin kaybolduğu iddia edilmez; alan bazlı filtre kullanan yol etkilenebilir.
 
@@ -103,7 +103,7 @@ PUT 201 döner. Yeni revision açıkça istenerek okunduğunda RouchDB yalnız `
 
 `as_i128` adı geniş integer desteği izlenimi verse de yalnız `as_i64`/`as_u64` okur. İkisi de başarısız olunca `compare_numbers`, değerleri f64'e dönüştürür. `arbitrary-precision` açıkken ayrı saklanan `18446744073709551616` ve `18446744073709551617` aynı f64'e yuvarlanır.
 
-**Yeniden üretim:** `library-probes --features arbitrary-precision`, `big_integer_eq` kaydı. İki belge ayrı sayıları taşır. `$eq:18446744073709551616` sorgusu RouchDB'de **iki belge**, CouchDB'de **yalnız `one`** döndürür. [Rust kanıtı](kanitlar/library-probes-arbitrary-precision.jsonl), [referans](kanitlar/couchdb-reference-probes.json).
+**Yeniden üretim:** `library-probes --features arbitrary-precision`, `big_integer_eq` kaydı. İki belge ayrı sayıları taşır. `$eq:18446744073709551616` sorgusu RouchDB'de **iki belge**, CouchDB'de **yalnız `one`** döndürür. [Rust kanıtı](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/library-probes-arbitrary-precision.jsonl), [referans](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/couchdb-reference-probes.json).
 
 **Etki:** Eşitlik, aralık, sıralama ve aynı comparator'ı kullanan indeks seçimleri yanlış olabilir. Selector tabanlı replication aynı sorgu motorunu kullandığından filtre doğruluğu da etkilenebilir. Varsayılan modda parse anında zaten f64'e yuvarlanan sayılarla bu feature hatası birbirinden ayrılmalıdır.
 
@@ -119,7 +119,7 @@ PUT 201 döner. Yeni revision açıkça istenerek okunduğunda RouchDB yalnız `
 
 Her facade kendi `MangoIndex.last_seq` değerini tutar. `destroy()` yalnız çağrılan handle'ın indekslerini temizler. Diğer handle'ın `index_candidates` yolu adapter kimliğini veya reset'i kontrol etmeden eski `since` ile changes okur; değişiklik boşsa eski adayları kullanır.
 
-**Yeniden üretim:** Ortak `Arc<MemoryAdapter>` → A ve B facade'ları. A ile `old:{x:1}` yazıp x indeksi yaratın; sequence 1 olsun. B ile destroy edip `new:{x:1}` yazın; yeni sequence tekrar 1 olur. A'nın indexed sorgusu **[]**, B'nin tam taraması **[new]** döner. [Kanıt](kanitlar/library-probes.jsonl), `shared_handle_reset`.
+**Yeniden üretim:** Ortak `Arc<MemoryAdapter>` → A ve B facade'ları. A ile `old:{x:1}` yazıp x indeksi yaratın; sequence 1 olsun. B ile destroy edip `new:{x:1}` yazın; yeni sequence tekrar 1 olur. A'nın indexed sorgusu **[]**, B'nin tam taraması **[new]** döner. [Kanıt](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/library-probes.jsonl), `shared_handle_reset`.
 
 **Etki:** Veri storage'da mevcutken indeksli sorgudan sessizce kaybolur. Tek handle ile `Database::destroy()` kullanıldığında indeks temizlenir; bulgu bütün destroy çağrılarını kapsamaz. redb için aynı algoritmik risk source'da vardır ancak bu özel reset deneyi yalnız memory backend'de yürütülmüştür.
 
@@ -135,7 +135,7 @@ Her facade kendi `MangoIndex.last_seq` değerini tutar. `destroy()` yalnız ça�
 
 HTTP önce design document'ı yeni alanlarla yazar, ardından facade `create_index` çağırır. Facade cache'i yalnız `name` ile anahtarlanır; bu isim varsa ddoc ve fields karşılaştırılmadan `exists` döner. Aynı isim farklı ddoc altında da çakışır.
 
-**Deney:** `same` adında `_design/first` içinde x indeksi yaratıldı; `_design/second` içinde y için aynı isim gönderildi. `_index` iki tanımı listelerken `_explain(y)` full scan dedi. Ardından first/same tanımı x'ten y'ye değiştirildi; `_index` y gösterirken `_explain(x)` hâlâ first/same x indeksini kullandığını gösterdi. [Kanıt](kanitlar/http-probes.json): `index_y_same_name`, `indexes_after_replace`, `explain_x_after_replace`.
+**Deney:** `same` adında `_design/first` içinde x indeksi yaratıldı; `_design/second` içinde y için aynı isim gönderildi. `_index` iki tanımı listelerken `_explain(y)` full scan dedi. Ardından first/same tanımı x'ten y'ye değiştirildi; `_index` y gösterirken `_explain(x)` hâlâ first/same x indeksini kullandığını gösterdi. [Kanıt](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/http-probes.json): `index_y_same_name`, `indexes_after_replace`, `explain_x_after_replace`.
 
 **Etki:** Gösterilen tanım yürütülen planı açıklamaz, restart sonrası rebuild davranışı değişebilir, isim bazlı silme diğer ddoc'un cache'ini etkileyebilir. Bu deneyde yanlış belge sonucu kanıtlanmadı; stale indeks tanımı nedeniyle her sorgunun veri kaybettiği iddia edilmez.
 
@@ -153,7 +153,7 @@ HTTP önce design document'ı yeni alanlarla yazar, ardından facade `create_ind
 | `_local` PUT | `routes/local.rs:75–79` | `_rev:0-18446744073709551615` | Bağlantı kapandı, worker panic |
 | Normal belge edit'i | `core/src/write.rs:140` | `new_edits=false` ile MAX generation seed; sonra update | redb blocking task panic; HTTP 500 ve iç hata metni |
 
-İlk iki yol `crates/rouchdb-server/src/`, son yol `crates/rouchdb-core/src/` altındadır. [Tam request sonuçları ve panic logları](kanitlar/http-probes.json): `bookmark_skip_overflow`, `local_revision_overflow`, `max_revision_seed`, `max_revision_edit`.
+İlk iki yol `crates/rouchdb-server/src/`, son yol `crates/rouchdb-core/src/` altındadır. [Tam request sonuçları ve panic logları](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/http-probes.json): `bookmark_skip_overflow`, `local_revision_overflow`, `max_revision_seed`, `max_revision_edit`.
 
 **Etki:** RouchDB'nin sayısal temsil sınırını aşan input/hesap kontrollü hata veya geniş temsil yerine panic/500 üretir. Input'un CouchDB'de geçersiz olduğu varsayılmaz. İlk panic sonrası health/info 200 verdi; **tüm sunucunun çöktüğü iddia edilmez**. Release davranışı overflow-check/profile ayarına bağlıdır ve çalıştırılmadan aynı sonuç garantilenemez. Auth açıksa bu DB uçlarına erişim yine credentials gerektirir.
 
@@ -169,7 +169,7 @@ HTTP önce design document'ı yeni alanlarla yazar, ardından facade `create_ind
 
 `ReplicationOptions.batch_size` sıfır olarak doğrulanmıyor. Changes `limit=0` boş döndüğünde replikasyon bunu kaynak tükenmiş gibi ele alıyor ve error olmadığı için `ok=true` üretiyor.
 
-**Kanıt:** Kaynakta bir belge varken `batch_size:0` ile sonuç `ok=true, docs_read=0, docs_written=0, target_count=0`. [Kanıt](kanitlar/library-probes.jsonl): `zero_batch`.
+**Kanıt:** Kaynakta bir belge varken `batch_size:0` ile sonuç `ok=true, docs_read=0, docs_written=0, target_count=0`. [Kanıt](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/library-probes.jsonl): `zero_batch`.
 
 **Etki:** Yanlış parametre, işlemin başarılı olduğu izlenimiyle veri taşımayı durdurur. Fiziksel veri silinmesi değildir; başarılı replikasyon sözleşmesi sorunudur. Varsayılan batch 100 etkilenmez.
 
@@ -183,7 +183,7 @@ HTTP önce design document'ı yeni alanlarla yazar, ardından facade `create_ind
 
 **Yerel kaynak:** `crates/rouchdb-server/src/routes/mod.rs:63–86`. Cookie'deki `trust_proxy` ayarı ayrı bir mekanizmadır; bu ayarın mevcut sözleşmesi Location başlıklarını yönettiğini garanti etmez.
 
-Resmî HTTP ayarları forwarded host'un Host'tan öncelikli olduğunu açıklar. CouchDB 3.5.1 `absolute_uri` kodu ve yeni gerçek HTTP deneyi bunu doğruladı: her iki sunucuda da forwarded başlığı `https://untrusted.invalid/...` Location üretebiliyor. [Resmî ayarlar](https://docs.couchdb.org/en/3.5.1/config/http.html#chttpd/x_forwarded_host), [sabit kaynak ve değerlendirme](ONLINE-KAYNAK-DOGRULAMASI.md#f07--forwarded-location-hata-iddiası-geri-çekildi), [CouchDB deney kaydı](kanitlar/upstream-reference-probes.json).
+Resmî HTTP ayarları forwarded host'un Host'tan öncelikli olduğunu açıklar. CouchDB 3.5.1 `absolute_uri` kodu ve yeni gerçek HTTP deneyi bunu doğruladı: her iki sunucuda da forwarded başlığı `https://untrusted.invalid/...` Location üretebiliyor. [Resmî ayarlar](https://docs.couchdb.org/en/3.5.1/config/http.html#chttpd/x_forwarded_host), [sabit kaynak ve değerlendirme](ONLINE-KAYNAK-DOGRULAMASI.md#f07--forwarded-location-hata-iddiası-geri-çekildi), [CouchDB deney kaydı](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/upstream-reference-probes.json).
 
 **Kapsam:** Bir 201 yanıtındaki URL etkisi tek başına 3xx redirect, SSRF, credentials sızıntısı veya auth bypass kanıtı değildir. Bu zincirlerin hiçbiri gösterilmedi.
 
@@ -197,7 +197,7 @@ Resmî HTTP ayarları forwarded host'un Host'tan öncelikli olduğunu açıklar.
 
 CouchDB DB info sözleşmesi `purge_seq` değerini **opak purge durumu belirteci** olarak tanımlar; işlem sayısı çıkarılmamalıdır. Clustered `_purge` yanıtında null dönebilir. Bu nedenle `_purge.purge_seq` ile DB info alanının birbirine sayısal eşitliği doğru kabul ölçütü değildir. [Resmî DB info sözleşmesi](https://docs.couchdb.org/en/3.5.1/api/database/common.html#db), [sürümü sabit kaynak analizi](ONLINE-KAYNAK-DOGRULAMASI.md#f08--purge-state-sorun-korundu-sayaç-eşitliği-beklentisi-kaldırıldı).
 
-**Deney:** Yeni CouchDB 3.5.1 çalışmasında purge öncesi/sonrası DB info belirteci değişti; `_purge` cevabı null verdi. RouchDB'de storage purge state değişmesine rağmen info hep 0 üretiyor. [RouchDB kanıtı](kanitlar/http-probes.json), [yeni CouchDB kanıtı](kanitlar/upstream-reference-probes.json).
+**Deney:** Yeni CouchDB 3.5.1 çalışmasında purge öncesi/sonrası DB info belirteci değişti; `_purge` cevabı null verdi. RouchDB'de storage purge state değişmesine rağmen info hep 0 üretiyor. [RouchDB kanıtı](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/http-probes.json), [yeni CouchDB kanıtı](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/upstream-reference-probes.json).
 
 **Etki:** DB info üzerinden purge state değişimini gözleyen istemci bu değişimi algılayamaz. Ayrıca disk/data size alanları da ölçüm olmayan placeholder'lardır. Bu bulgu purge edilen verinin storage'da kaldığını göstermez.
 
@@ -211,7 +211,7 @@ CouchDB DB info sözleşmesi `purge_seq` değerini **opak purge durumu belirteci
 
 **Kaynak:** Rust facade `crates/rouchdb/src/lib.rs:915–918` boş listeyi kabul eder; HTTP `crates/rouchdb-server/src/routes/query.rs:279–283` bunu 400 ile reddeder.
 
-Resmî CouchDB 3.5.1 validator yolu boş listeyi kabul ediyor. PouchDB 9.0.0 da bunu reddetmiyor. Yeni referans deneylerinin **ikisinde de** `fields:[]` için `created` alındı. Dolayısıyla Rust tarafının kabulü upstream ile uyumludur. [Sabit kaynaklar ve online değerlendirme](ONLINE-KAYNAK-DOGRULAMASI.md#f09--boş-indeks-önceki-validation-gerekçesi-geri-çekildi), [CouchDB deneyleri](kanitlar/upstream-reference-probes.json), [PouchDB deneyleri](kanitlar/pouchdb-upstream-probes.json).
+Resmî CouchDB 3.5.1 validator yolu boş listeyi kabul ediyor. PouchDB 9.0.0 da bunu reddetmiyor. Yeni referans deneylerinin **ikisinde de** `fields:[]` için `created` alındı. Dolayısıyla Rust tarafının kabulü upstream ile uyumludur. [Sabit kaynaklar ve online değerlendirme](ONLINE-KAYNAK-DOGRULAMASI.md#f09--boş-indeks-önceki-validation-gerekçesi-geri-çekildi), [CouchDB deneyleri](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/upstream-reference-probes.json), [PouchDB deneyleri](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/pouchdb-upstream-probes.json).
 
 **Kalan fark:** RouchDB HTTP katmanı aynı tanımı kabul etmiyor. Bu, kabul edilen API kapsamı farkıdır; boş indeks kabulünden doğan yanlış belge sonucu kanıtlanmadı. Yedi aktif davranış hatasına dahil edilmedi.
 
@@ -270,9 +270,9 @@ Auth kapalı yerel sunucuda security document'a member yazmak erişimi kısıtla
 | Denetime özgü HTTP deneyleri | F01/F04/F05/F07/F08 tekrarlandı | `http-probes.json` |
 | Referans CouchDB deneyleri | Tombstone ve sayı farkı doğrulandı; nil bookmark eşdeğer | `couchdb-reference-probes.json` |
 
-Online kontrol turunda ayrıca [yeni CouchDB istekleri](kanitlar/upstream-reference-probes.json) ve [PouchDB 9.0.0 deneyleri](kanitlar/pouchdb-upstream-probes.json) tamamlandı; upstream kaynaklar [hash manifestinde](kanitlar/online-source-manifest.json) sabitlenmiştir. Yukarıdaki geniş RouchDB testleri önceki denetim koşusudur, bu turda tekrar yürütülmemiştir.
+Online kontrol turunda ayrıca [yeni CouchDB istekleri](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/upstream-reference-probes.json) ve [PouchDB 9.0.0 deneyleri](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/pouchdb-upstream-probes.json) tamamlandı; upstream kaynaklar [hash manifestinde](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/online-source-manifest.json) sabitlenmiştir. Yukarıdaki geniş RouchDB testleri önceki denetim koşusudur, bu turda tekrar yürütülmemiştir.
 
-Sayılar test binary'lerinin `test result` satırlarından toplanmıştır; workspace satırı unit/integration/doctest toplamıdır. İki feature çalışmasındaki aynı testler iki ayrı çalışmadır; toplamı benzersiz test sayısı değildir. Özet makine tarafından [validation-summary.json](kanitlar/validation-summary.json) dosyasına da yazılmıştır.
+Sayılar test binary'lerinin `test result` satırlarından toplanmıştır; workspace satırı unit/integration/doctest toplamıdır. İki feature çalışmasındaki aynı testler iki ayrı çalışmadır; toplamı benzersiz test sayısı değildir. Özet makine tarafından [validation-summary.json](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/validation-summary.json) dosyasına da yazılmıştır.
 
 CouchDB testleri mevcut servise yöneltilmedi: özel container, loopback'e publish edilen rastgele port ve test verileri kullanıldı. HTTP deneyleri ayrı temporary redb dosyaları kullandı; PouchDB runner her senaryoda ayrı temporary DB açtı. İnceleme sonunda denetime ait container kapatıldı. Kullanıcının mevcut veritabanları açılmadı veya yükseltilmedi.
 

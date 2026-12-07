@@ -4,7 +4,7 @@
 
 Önce resmî belgeler ve upstream kaynak kodu okundu, ardından yalnız açık kalan davranışlar için yeni referans deneyleri yapıldı. Kaynaklar üçüncü taraf özetlerinden alınmadı. CouchDB **3.5.1** etiketi `44f6a43d81b83b203a110f6036d107dc2afb5556`, PouchDB **9.0.0** etiketi `b2882c1bd006bc2aaeb6fdc83ea632c9c923b9b1` commit'lerine sabitlendi.
 
-PouchDB release etiketi paketlerin `src/` ağacını içermediği için resmî, küçültülmemiş `dist/pouchdb.js` ve `dist/pouchdb.find.js` okundu. Bu dosyaların kaynak linkleri commit'e sabittir. CouchDB belgelerinin değişebilen `stable` sayfalarına ek olarak aynı 3.5.1 commit'indeki RST kaynakları da okundu. URL ve SHA-256 kayıtları [online-source-manifest.json](kanitlar/online-source-manifest.json) içindedir.
+PouchDB release etiketi paketlerin `src/` ağacını içermediği için resmî, küçültülmemiş `dist/pouchdb.js` ve `dist/pouchdb.find.js` okundu. Bu dosyaların kaynak linkleri commit'e sabittir. CouchDB belgelerinin değişebilen `stable` sayfalarına ek olarak aynı 3.5.1 commit'indeki RST kaynakları da okundu. URL ve SHA-256 kayıtları [online-source-manifest.json](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/online-source-manifest.json) içindedir.
 
 **Sonuç:** İlk dokuz madde artık aynı türden dokuz hata olarak sunulmuyor. **7 davranış hatası korunuyor; F07 sertleştirme önerisine ayrıldı; F09'un eski gerekçesi geri çekilip HTTP API uyum farkı olarak düzeltildi.** F03'ün kıyası, F04'ün replacement önerisi, F05'in input sınırı ve F08'in purge beklentisi daraltıldı. Ana rapor ve teknik doküman bu sonuçlarla güncellendi.
 
@@ -80,8 +80,8 @@ Kalan gözlem ters yöndedir: RouchDB HTTP 400 döndürürken Rust API, CouchDB 
 
 ## Yeni deneylerin kanıtları ve sınırlar
 
-- [CouchDB referans istekleri ve yanıtları](kanitlar/upstream-reference-probes.json); [betik](kanitlar/upstream-reference-probes.py).
-- [PouchDB referans sonuçları](kanitlar/pouchdb-upstream-probes.json); [betik](kanitlar/pouchdb-upstream-probes.cjs).
-- [Sabit kaynak sürümleri, URL ve hash manifesti](kanitlar/online-source-manifest.json).
+- [CouchDB referans istekleri ve yanıtları](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/upstream-reference-probes.json); [betik](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/upstream-reference-probes.py).
+- [PouchDB referans sonuçları](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/pouchdb-upstream-probes.json); [betik](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/pouchdb-upstream-probes.cjs).
+- [Sabit kaynak sürümleri, URL ve hash manifesti](https://github.com/quickly-ltd/rouchdb/blob/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar/online-source-manifest.json).
 
 CouchDB deneyleri ayrı Docker container'da, PouchDB deneyleri RAM'de yürütüldü. RouchDB'nin tam test suite'leri bu online inceleme turunda tekrar çalıştırılmadı; önceki rapordaki geçerli günlükler korundu. RouchDB uygulama kodunda değişiklik yapılmadı.
