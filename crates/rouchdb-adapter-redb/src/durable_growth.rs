@@ -16,7 +16,7 @@ use std::path::Path;
 use redb::backends::FileBackend;
 use redb::{Builder, Database, DatabaseError, StorageBackend};
 
-/// A [`StorageBackend`] whose length is on disk when `set_len` returns.
+/// A [`StorageBackend`] that has made a larger length durable when `set_len` returns.
 #[derive(Debug)]
 struct DurableGrowth<B>(B);
 
@@ -30,8 +30,14 @@ impl<B: StorageBackend> StorageBackend for DurableGrowth<B> {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
+        let grows = len > self.0.len()?;
         self.0.set_len(len)?;
-        self.0.sync_data(false)
+        // redb shrinks the file only after the header of the smaller layout
+        // is durable, so shrinking needs no sync.
+        if grows {
+            self.0.sync_data(false)?;
+        }
+        Ok(())
     }
 
     fn sync_data(&self, eventual: bool) -> io::Result<()> {
