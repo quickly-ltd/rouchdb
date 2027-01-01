@@ -31,6 +31,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 - **Fix `SelectorIndex` edge cases (rouchdb-server):** evaluate `$in` correctly against array-valued fields, handle empty `$or` arrays without false positives, and refresh the selector index after `_purge`.
 - **Reset `pending_changes` after local database `destroy()` (rouchdb-server):** `ActiveTasks::sync_status_with_pending` now records the source adapter's `id()` on `CaughtUp` and leaves `pending_changes` as `None` when the local database has been destroyed/recreated until a new push catches up.
 - **`_changes?limit=0` returns no change with every filter (rouchdb-server).** With `filter=_design` the request panicked (the connection closed without an answer) when the database had a design document, and with `filter=_selector` on a server with `selector_index_fields` it returned one change. As in CouchDB 3.5.1, both now answer an empty page whose `last_seq` is `since`.
+- **`_changes?descending=true&limit=0` answers like CouchDB 3.5.1.** With a selector, `Database::changes` (and so `filter=_selector`) returned `since` as `last_seq`; it is now the current sequence, as without a selector. The server's `pending` left out the newest change; it now counts every change, since none was returned.
 
 ### Added
 

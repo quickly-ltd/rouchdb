@@ -407,14 +407,12 @@ async fn pending(state: &AppState, opts: &ChangesOptions, batch: &ChangesRespons
     if (batch.results.len() as u64) < limit {
         return 0;
     }
-    let last = batch
-        .results
-        .last()
-        .map_or(&batch.last_seq, |change| &change.seq);
+    let last = batch.results.last().map(|change| change.seq.clone());
     let (since, before) = if opts.descending {
-        (Seq::zero(), Some(last.clone()))
+        // Nothing returned (`limit=0`): every change remains.
+        (Seq::zero(), last)
     } else {
-        (last.clone(), None)
+        (last.unwrap_or_else(|| batch.last_seq.clone()), None)
     };
     let adapter = state.db.adapter();
     adapter.count_changes(since, before).await.unwrap_or(0)

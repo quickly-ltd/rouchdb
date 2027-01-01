@@ -746,13 +746,9 @@ async fn changes_limit_zero_returns_nothing_with_every_filter() {
                     ("since=0", 0, 4),
                     ("since=2", 2, 2),
                     ("since=4", 4, 0),
-                    ("descending=true", 4, 3),
+                    ("descending=true", 4, 4),
+                    ("descending=true&since=2", 4, 4),
                 ] {
-                    // `Database::changes` answers a descending selector feed
-                    // with `last_seq: 0` here: a separate bug.
-                    if position.starts_with("descending") && filter.ends_with("_selector") {
-                        continue;
-                    }
                     let uri = format!("/db/_changes?limit=0&{position}{filter}");
                     let resp = post(&app, &uri, body.clone()).await;
                     assert_eq!(resp.status, StatusCode::OK, "{kind} {uri}");
@@ -883,11 +879,6 @@ async fn changes_pending_matches_a_recount_of_the_feed() {
             for descending in [false, true] {
                 for since in [0, 3, 5, 6, 9, 50, u64::MAX] {
                     for limit in [None, Some(0), Some(1), Some(2), Some(6), Some(7)] {
-                        // `_design` with `limit=0` panics in `fetch`, before
-                        // `pending` is computed: a separate bug.
-                        if limit == Some(0) && filter.ends_with("_design") {
-                            continue;
-                        }
                         let mut uri =
                             format!("/db/_changes?since={since}&descending={descending}{filter}");
                         if let Some(limit) = limit {
@@ -899,7 +890,8 @@ async fn changes_pending_matches_a_recount_of_the_feed() {
                         let last = last.as_u64().unwrap();
                         let full = limit.is_some_and(|limit| results.len() == limit);
                         let left = seqs.iter().filter(|seq| match descending {
-                            true => **seq < last,
+                            // Nothing returned: everything is left.
+                            true => results.is_empty() || **seq < last,
                             false => **seq > last,
                         });
                         let expected = if full { left.count() } else { 0 };
@@ -912,7 +904,7 @@ async fn changes_pending_matches_a_recount_of_the_feed() {
         // And a few spelled out.
         for (uri, expected) in [
             ("/db/_changes?limit=0", 6),
-            ("/db/_changes?limit=0&descending=true", 5),
+            ("/db/_changes?limit=0&descending=true", 6),
             ("/db/_changes?limit=2", 4),
             ("/db/_changes?limit=2&since=4", 2),
             ("/db/_changes?limit=2&descending=true", 4),
@@ -1012,6 +1004,8 @@ async fn couchdb_differential() {
     let mut probes = vec![
         probe(Method::POST, "/_bulk_docs", Some(docs)),
         probe(Method::GET, "/_changes?limit=1", None),
+        probe(Method::GET, "/_changes?limit=0", None),
+        probe(Method::GET, "/_changes?limit=0&descending=true", None),
         probe(Method::GET, "/nope", None),
         probe(Method::GET, "/a1?rev=garbage", None),
         probe(Method::GET, "/a1/att?rev=garbage", None),
