@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use common::*;
-use rouchdb::Database;
+use rouchdb::{Database, Plugin};
 use rouchdb_server::ServerConfig;
 use serde_json::{Value, json};
 
@@ -762,6 +762,106 @@ async fn changes_report_pending_and_omit_deleted_false() {
     }
     assert_eq!(results[2]["id"], "c");
     assert_eq!(results[2]["deleted"], true);
+}
+
+/// `pending` is the number of unfiltered changes left after the last one
+/// returned, in the direction of the feed, on every local adapter and with
+/// plugins: recounted here from the whole feed.
+#[tokio::test]
+async fn changes_pending_matches_a_recount_of_the_feed() {
+    struct Noop;
+    impl Plugin for Noop {
+        fn name(&self) -> &str {
+            "noop"
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| Database::open(dir.path().join(name), DB).unwrap();
+    for (kind, db) in [
+        ("memory", Database::memory(DB)),
+        ("redb", open("plain.redb")),
+        (
+            "memory+plugin",
+            Database::memory(DB).with_plugin(Arc::new(Noop)),
+        ),
+        (
+            "redb+plugin",
+            open("plugin.redb").with_plugin(Arc::new(Noop)),
+        ),
+    ] {
+        // Updates and a deletion leave gaps in the sequences.
+        for id in ["a", "b", "c", "_design/d", "e", "f"] {
+            db.put(id, json!({"n": 1})).await.unwrap();
+        }
+        for id in ["a", "e"] {
+            let rev = db.get(id).await.unwrap().rev.unwrap().to_string();
+            db.update(id, &rev, json!({"n": 2})).await.unwrap();
+        }
+        let rev = db.get("b").await.unwrap().rev.unwrap().to_string();
+        db.remove("b", &rev).await.unwrap();
+        let app = app_with(Arc::new(db), &config());
+
+        let feed = get(&app, "/db/_changes").await.json();
+        let seqs: Vec<u64> = feed["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, [3, 4, 6, 7, 8, 9], "{kind}");
+
+        let doc_ids = json!({"doc_ids": ["a", "c", "f"]});
+        let selector = json!({"selector": {"n": 1}});
+        for (filter, body) in [
+            ("", json!({})),
+            ("&filter=_doc_ids", doc_ids),
+            ("&filter=_selector", selector),
+            ("&filter=_design", json!({})),
+        ] {
+            for descending in [false, true] {
+                for since in [0, 3, 5, 6, 9, 50, u64::MAX] {
+                    for limit in [None, Some(0), Some(1), Some(2), Some(6), Some(7)] {
+                        // `_design` with `limit=0` panics in `fetch`, before
+                        // `pending` is computed: a separate bug.
+                        if limit == Some(0) && filter.ends_with("_design") {
+                            continue;
+                        }
+                        let mut uri =
+                            format!("/db/_changes?since={since}&descending={descending}{filter}");
+                        if let Some(limit) = limit {
+                            uri += &format!("&limit={limit}");
+                        }
+                        let page = post(&app, &uri, body.clone()).await.json();
+                        let results = page["results"].as_array().unwrap();
+                        let last = results.last().map_or(&page["last_seq"], |c| &c["seq"]);
+                        let last = last.as_u64().unwrap();
+                        let full = limit.is_some_and(|limit| results.len() == limit);
+                        let left = seqs.iter().filter(|seq| match descending {
+                            true => **seq < last,
+                            false => **seq > last,
+                        });
+                        let expected = if full { left.count() } else { 0 };
+                        assert_eq!(page["pending"], expected, "{kind} {uri}: {page}");
+                    }
+                }
+            }
+        }
+
+        // And a few spelled out.
+        for (uri, expected) in [
+            ("/db/_changes?limit=0", 6),
+            ("/db/_changes?limit=0&descending=true", 5),
+            ("/db/_changes?limit=2", 4),
+            ("/db/_changes?limit=2&since=4", 2),
+            ("/db/_changes?limit=2&descending=true", 4),
+            ("/db/_changes?limit=1&filter=_design", 4),
+            ("/db/_changes?limit=1&since=9", 0),
+        ] {
+            let page = get(&app, uri).await.json();
+            assert_eq!(page["pending"], expected, "{kind} {uri}: {page}");
+        }
+    }
 }
 
 // ─── Differential check against a live CouchDB ─────────────────────────────

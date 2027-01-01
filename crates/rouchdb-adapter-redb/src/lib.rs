@@ -880,6 +880,10 @@ impl Adapter for RedbAdapter {
         self.run(move |db| db.changes(opts)).await
     }
 
+    async fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
+        self.run(move |db| db.count_changes(since, before)).await
+    }
+
     async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
         self.run(move |db| db.revs_diff(revs)).await
     }
@@ -1283,6 +1287,25 @@ impl Inner {
         };
 
         Ok(AllDocsResponse::new(total_rows, opts.skip, rows).with_update_seq(update_seq))
+    }
+
+    /// Count change records by key only: neither the records nor the
+    /// documents they point to are read.
+    fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
+        let start = since.as_num().saturating_add(1);
+        let read_txn = db_err!(self.db.begin_read())?;
+        let changes_table = db_err!(read_txn.open_table(CHANGES_TABLE))?;
+        let range = match before.map(|seq| seq.as_num()) {
+            Some(end) if end <= start => return Ok(0),
+            Some(end) => db_err!(changes_table.range(start..end))?,
+            None => db_err!(changes_table.range(start..))?,
+        };
+        let mut count = 0;
+        for entry in range {
+            db_err!(entry)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse> {

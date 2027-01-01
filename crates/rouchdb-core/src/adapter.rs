@@ -128,6 +128,34 @@ pub trait Adapter: Send + Sync {
     /// Get changes since a given sequence number.
     async fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse>;
 
+    /// Count the changes after `since` and, with `before`, strictly before
+    /// that sequence: the number of results an unfiltered, unlimited
+    /// [`changes`](Adapter::changes) would return for that range (0 when it
+    /// is empty or inverted). The server uses it for the `pending` of a
+    /// limited `_changes` page.
+    ///
+    /// The default reads the whole feed after `since` and counts it, which
+    /// makes reading a large feed page by page quadratic: override it if the
+    /// storage can count its sequences without loading the documents, as the
+    /// memory and redb adapters do. An adapter that wraps another one should
+    /// forward it.
+    async fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
+        let rest = self
+            .changes(ChangesOptions {
+                since,
+                ..Default::default()
+            })
+            .await?;
+        Ok(match before {
+            Some(before) => rest
+                .results
+                .iter()
+                .filter(|change| change.seq.as_num() < before.as_num())
+                .count(),
+            None => rest.results.len(),
+        } as u64)
+    }
+
     /// Compare sets of document revisions to find which ones the adapter
     /// is missing. Used during replication to avoid transferring data the
     /// target already has.
@@ -264,7 +292,8 @@ mod tests {
     use super::*;
     use crate::error::RouchError;
 
-    /// An adapter that only implements the required methods.
+    /// An adapter that only implements the required methods. Its changes
+    /// feed has the sequences 2, 5 and 6.
     struct Minimal;
 
     #[async_trait]
@@ -281,8 +310,15 @@ mod tests {
         async fn all_docs(&self, _: AllDocsOptions) -> Result<AllDocsResponse> {
             unimplemented!()
         }
-        async fn changes(&self, _: ChangesOptions) -> Result<ChangesResponse> {
-            unimplemented!()
+        async fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse> {
+            assert_eq!(opts.limit, None);
+            let since = opts.since.as_num();
+            let results = [2u64, 5, 6]
+                .into_iter()
+                .filter(|seq| *seq > since)
+                .map(|seq| ChangeEvent::new(seq, format!("d{seq}"), ["1-a"]))
+                .collect();
+            Ok(ChangesResponse::new(results, 6))
         }
         async fn revs_diff(&self, _: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
             unimplemented!()
@@ -333,6 +369,28 @@ mod tests {
         // Implementors that do not announce changes keep compiling and are
         // polled by live feeds.
         assert!(Minimal.subscribe().is_none());
+    }
+
+    #[tokio::test]
+    async fn default_count_changes_counts_the_feed() {
+        // Implementors that do not count their sequences keep compiling and
+        // get the count from their changes feed.
+        for (since, before, expected) in [
+            (0, None, 3),
+            (2, None, 2),
+            (6, None, 0),
+            (u64::MAX, None, 0),
+            (0, Some(6), 2),
+            (0, Some(2), 0),
+            (2, Some(6), 1),
+            (5, Some(2), 0),
+        ] {
+            let count = Minimal
+                .count_changes(Seq::Num(since), before.map(Seq::Num))
+                .await
+                .unwrap();
+            assert_eq!(count, expected, "since {since}, before {before:?}");
+        }
     }
 
     #[tokio::test]

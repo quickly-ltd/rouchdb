@@ -2110,7 +2110,59 @@ async fn changes_options(mut fx: Fx) {
     );
 }
 
-conformance!(changes: changes_options);
+/// `count_changes` is the number of results the unfiltered feed has in the
+/// range, whatever the range: gaps left by updates and deletions, bounds on
+/// and between sequences, empty and inverted ranges, huge bounds.
+async fn count_changes_matches_the_feed(mut fx: Fx) {
+    let count = |db: Database| async move { db.adapter().count_changes(Seq::zero(), None).await };
+    assert_eq!(count(fx.sibling("empty")).await.unwrap(), 0);
+
+    let ra = write(fx.db(), serde_json::json!({"_id": "a"})).await; // seq 1
+    let rb = write(fx.db(), serde_json::json!({"_id": "b"})).await; // seq 2
+    write(fx.db(), serde_json::json!({"_id": "c"})).await; // seq 3
+    write(fx.db(), serde_json::json!({"_id": "a", "_rev": ra})).await; // seq 4
+    make_conflict(fx.db(), "k").await; // 5, 6, 7
+    fx.db().remove("b", &rb).await.unwrap(); // seq 8
+    fx.reopen();
+    let db = fx.db();
+
+    let seqs: Vec<u64> = db
+        .changes(ChangesOptions::default())
+        .await
+        .unwrap()
+        .results
+        .iter()
+        .map(|c| c.seq.as_num())
+        .collect();
+    assert_eq!(seqs, [3, 4, 7, 8]);
+
+    let bounds = || (0..=10).chain([u64::MAX - 1, u64::MAX]);
+    for since in bounds() {
+        for before in bounds().map(Some).chain([None]) {
+            let expected = seqs
+                .iter()
+                .filter(|seq| **seq > since && before.is_none_or(|before| **seq < before))
+                .count() as u64;
+            let count = db
+                .adapter()
+                .count_changes(Seq::Num(since), before.map(Seq::Num))
+                .await
+                .unwrap();
+            assert_eq!(count, expected, "since {since}, before {before:?}");
+        }
+    }
+
+    // Opaque sequences count by their numeric prefix, as `changes` reads them.
+    let (since, before) = (Seq::Str("3-x".into()), Seq::Str("8-y".into()));
+    let count = db.adapter().count_changes(since, Some(before)).await;
+    assert_eq!(count.unwrap(), 2);
+
+    db.destroy().await.unwrap();
+    let count = db.adapter().count_changes(Seq::zero(), None).await;
+    assert_eq!(count.unwrap(), 0);
+}
+
+conformance!(changes: changes_options, count_changes_matches_the_feed);
 
 // === section: batches ===
 
