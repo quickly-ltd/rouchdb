@@ -301,26 +301,44 @@ fn is_design_doc(id: &str) -> bool {
     id.starts_with("_design/")
 }
 
+/// Documents [`build_index`] holds in memory at a time.
+const BUILD_PAGE: u64 = 1000;
+
 /// Build an index from all documents in an adapter.
 ///
-/// Design documents are not indexed.
+/// Design documents are not indexed. The documents are read in pages, each
+/// its own snapshot, and only their keys are kept: to account for writes made
+/// meanwhile, apply the changes since a sequence read *before* the build
+/// ([`BuiltIndex::apply_changes`]).
 pub async fn build_index(adapter: &dyn Adapter, def: &IndexDefinition) -> Result<BuiltIndex> {
-    let all = adapter
-        .all_docs(AllDocsOptions {
-            include_docs: true,
-            ..AllDocsOptions::new()
-        })
-        .await?;
-
     let mut entries: Vec<(Vec<serde_json::Value>, String)> = Vec::new();
-
-    // A range query only returns document rows, whose key is the id.
-    for row in &all.rows {
-        if is_design_doc(&row.key) {
-            continue;
+    let mut last: Option<String> = None;
+    loop {
+        let page = adapter
+            .all_docs(AllDocsOptions {
+                include_docs: true,
+                start_key: last.clone(),
+                limit: Some(BUILD_PAGE),
+                ..AllDocsOptions::new()
+            })
+            .await?;
+        let full = page.rows.len() as u64 >= BUILD_PAGE;
+        let previous = last.take();
+        // A range query only returns document rows, whose key is the id.
+        for row in page.rows {
+            // The page starts with the last document of the one before.
+            if previous.as_ref() == Some(&row.key) {
+                continue;
+            }
+            if let Some(doc) = &row.doc
+                && !is_design_doc(&row.key)
+            {
+                entries.push((index_key(def, doc), row.key.clone()));
+            }
+            last = Some(row.key);
         }
-        if let Some(ref doc_json) = row.doc {
-            entries.push((index_key(def, doc_json), row.key.clone()));
+        if !full || last.is_none() {
+            break;
         }
     }
 
