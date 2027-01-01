@@ -58,7 +58,7 @@ impl Paged {
         doc.rev.unwrap().to_string()
     }
 
-    /// The first page ended at `d00999`, the second one will at `d01999`.
+    /// The first page ended at `d00999`, where the second one starts.
     async fn after_first_page(&self) {
         let mut batch = Vec::new();
         // Changed and deleted, behind the build and ahead of it.
@@ -73,8 +73,9 @@ impl Paged {
         batch.push(json!({"_id": "z", "x": 77}));
         batch.push(json!({"_id": "_design/app", "x": 77}));
         self.write(docs(batch)).await;
-        // Gone without leaving a change.
-        let purged = ["d00003", "d01502"];
+        // Gone without leaving a change: the index keeps `d00006`, which no
+        // query may return.
+        let purged = ["d00003", "d00006", "d01502"];
         let mut request = HashMap::new();
         for id in purged {
             request.insert(id.to_string(), vec![self.rev(id).await]);
@@ -266,8 +267,8 @@ async fn writes_during_the_build_are_not_missed() {
                 count,
                 match script {
                     During::Nothing => 2500,
-                    // Six gone (two came back) and three new ones.
-                    During::Writes => 2500 - 6 + 2 + 3,
+                    // Seven gone (two came back) and three new ones.
+                    During::Writes => 2500 - 7 + 2 + 3,
                     During::Reset => 2,
                 }
             );
