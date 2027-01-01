@@ -4,7 +4,7 @@ use std::process;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use rouchdb::{
     AllDocsOptions, BulkDocsOptions, ChangesOptions, Database, Document, FindOptions, GetOptions,
     RedbAdapter, ReplicationOptions, RouchError, UpgradePolicy,
@@ -24,102 +24,19 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Show database info (doc count, update sequence)
-    Info {
-        /// Path to the .redb file
-        path: String,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Info(InfoArgs),
 
     /// Get a single document by ID
-    Get {
-        /// Path to the .redb file
-        path: String,
-        /// Document ID
-        doc_id: String,
-        /// Fetch a specific revision
-        #[arg(long)]
-        rev: Option<String>,
-        /// Include conflict information
-        #[arg(long)]
-        conflicts: bool,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Get(GetArgs),
 
     /// List all documents
-    AllDocs {
-        /// Path to the .redb file
-        path: String,
-        /// Include full document bodies
-        #[arg(long)]
-        include_docs: bool,
-        /// Start key for range query
-        #[arg(long)]
-        start_key: Option<String>,
-        /// End key for range query
-        #[arg(long)]
-        end_key: Option<String>,
-        /// Maximum number of documents to return
-        #[arg(long)]
-        limit: Option<u64>,
-        /// Number of documents to skip
-        #[arg(long, default_value = "0")]
-        skip: u64,
-        /// Reverse the order of results
-        #[arg(long)]
-        descending: bool,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    AllDocs(AllDocsArgs),
 
     /// Query documents using a Mango selector
-    Find {
-        /// Path to the .redb file
-        path: String,
-        /// Mango selector as JSON string
-        #[arg(long)]
-        selector: String,
-        /// Comma-separated list of fields to return
-        #[arg(long)]
-        fields: Option<String>,
-        /// Sort specification as JSON (e.g. '[{"age": "asc"}]')
-        #[arg(long)]
-        sort: Option<String>,
-        /// Maximum number of results
-        #[arg(long)]
-        limit: Option<u64>,
-        /// Number of results to skip
-        #[arg(long)]
-        skip: Option<u64>,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Find(FindArgs),
 
     /// Show the changes feed
-    Changes {
-        /// Path to the .redb file
-        path: String,
-        /// Start after this sequence number
-        #[arg(long, default_value = "0")]
-        since: u64,
-        /// Maximum number of changes
-        #[arg(long)]
-        limit: Option<u64>,
-        /// Include full document bodies
-        #[arg(long)]
-        include_docs: bool,
-        /// Reverse the order
-        #[arg(long)]
-        descending: bool,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Changes(ChangesArgs),
 
     /// Export all documents as a JSON array
     ///
@@ -128,13 +45,7 @@ enum Commands {
     /// `import` restores. Revision history and conflicting revisions are not
     /// exported (a warning names the documents that have conflicts); use
     /// `replicate` to copy a database with its full history.
-    Dump {
-        /// Path to the .redb file
-        path: String,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Dump(DumpArgs),
 
     /// Replicate between a redb file and CouchDB (or two redb files)
     ///
@@ -146,21 +57,7 @@ enum Commands {
     ///
     /// Exits with status 1 if any document could not be replicated; the
     /// "errors" field of the output says which and why.
-    Replicate {
-        /// Source: path to an existing .redb file or CouchDB URL
-        source: String,
-        /// Target: path to .redb file or CouchDB URL
-        target: String,
-        /// Mango selector to filter documents (JSON string)
-        #[arg(long)]
-        selector: Option<String>,
-        /// Database name for source (if redb)
-        #[arg(long)]
-        source_name: Option<String>,
-        /// Database name for target (if redb)
-        #[arg(long)]
-        target_name: Option<String>,
-    },
+    Replicate(ReplicateArgs),
 
     /// Upgrade a database file written by rouchdb 0.4 or earlier
     ///
@@ -173,73 +70,19 @@ enum Commands {
     /// `--no-backup`). The first `compact` after the upgrade deletes the
     /// bodies of old revisions and attachment bytes only they reference: read
     /// the report before compacting.
-    Migrate {
-        /// Path to the .redb file
-        path: String,
-        /// Write the backup here instead of next to the file (must not
-        /// exist)
-        #[arg(long, value_name = "PATH", conflicts_with = "no_backup")]
-        backup: Option<std::path::PathBuf>,
-        /// Upgrade in place without writing a backup
-        #[arg(long)]
-        no_backup: bool,
-        /// Only report what the upgrade would do; the file is only read
-        #[arg(long, conflicts_with_all = ["backup", "no_backup"])]
-        dry_run: bool,
-    },
+    Migrate(MigrateArgs),
 
     /// Compact the database
-    Compact {
-        /// Path to the .redb file
-        path: String,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Compact(CompactArgs),
 
     /// Create or update a document
-    Put {
-        /// Path to the .redb file
-        path: String,
-        /// Document ID
-        doc_id: String,
-        /// Document body as JSON string
-        body: String,
-        /// Current revision (required for updates)
-        #[arg(long)]
-        rev: Option<String>,
-        /// Auto-fetch current revision before updating (upsert)
-        #[arg(long, short)]
-        force: bool,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Put(PutArgs),
 
     /// Delete a document
-    Delete {
-        /// Path to the .redb file
-        path: String,
-        /// Document ID
-        doc_id: String,
-        /// Current revision (required)
-        #[arg(long)]
-        rev: String,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Delete(DeleteArgs),
 
     /// Create a document with an auto-generated ID
-    Post {
-        /// Path to the .redb file
-        path: String,
-        /// Document body as JSON string
-        body: String,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Post(PostArgs),
 
     /// Import documents from a JSON file (array of objects)
     ///
@@ -247,15 +90,211 @@ enum Commands {
     /// attachments ("_attachments": {name: {content_type, data: <base64>}}),
     /// as written by `dump`, are restored; attachment stubs without data are
     /// rejected. Exits with status 1 if any document fails to import.
-    Import {
-        /// Path to the .redb file
-        path: String,
-        /// Path to the JSON file to import (array of docs, each with "_id")
-        file: String,
-        /// Database name (defaults to filename without extension)
-        #[arg(long)]
-        db_name: Option<String>,
-    },
+    Import(ImportArgs),
+}
+
+#[derive(Args)]
+struct InfoArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct GetArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Document ID
+    doc_id: String,
+    /// Fetch a specific revision
+    #[arg(long)]
+    rev: Option<String>,
+    /// Include conflict information
+    #[arg(long)]
+    conflicts: bool,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct AllDocsArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Include full document bodies
+    #[arg(long)]
+    include_docs: bool,
+    /// Start key for range query
+    #[arg(long)]
+    start_key: Option<String>,
+    /// End key for range query
+    #[arg(long)]
+    end_key: Option<String>,
+    /// Maximum number of documents to return
+    #[arg(long)]
+    limit: Option<u64>,
+    /// Number of documents to skip
+    #[arg(long, default_value = "0")]
+    skip: u64,
+    /// Reverse the order of results
+    #[arg(long)]
+    descending: bool,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct FindArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Mango selector as JSON string
+    #[arg(long)]
+    selector: String,
+    /// Comma-separated list of fields to return
+    #[arg(long)]
+    fields: Option<String>,
+    /// Sort specification as JSON (e.g. '[{"age": "asc"}]')
+    #[arg(long)]
+    sort: Option<String>,
+    /// Maximum number of results
+    #[arg(long)]
+    limit: Option<u64>,
+    /// Number of results to skip
+    #[arg(long)]
+    skip: Option<u64>,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct ChangesArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Start after this sequence number
+    #[arg(long, default_value = "0")]
+    since: u64,
+    /// Maximum number of changes
+    #[arg(long)]
+    limit: Option<u64>,
+    /// Include full document bodies
+    #[arg(long)]
+    include_docs: bool,
+    /// Reverse the order
+    #[arg(long)]
+    descending: bool,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct DumpArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct ReplicateArgs {
+    /// Source: path to an existing .redb file or CouchDB URL
+    source: String,
+    /// Target: path to .redb file or CouchDB URL
+    target: String,
+    /// Mango selector to filter documents (JSON string)
+    #[arg(long)]
+    selector: Option<String>,
+    /// Database name for source (if redb)
+    #[arg(long)]
+    source_name: Option<String>,
+    /// Database name for target (if redb)
+    #[arg(long)]
+    target_name: Option<String>,
+}
+
+#[derive(Args)]
+struct MigrateArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Write the backup here instead of next to the file (must not
+    /// exist)
+    #[arg(long, value_name = "PATH", conflicts_with = "no_backup")]
+    backup: Option<std::path::PathBuf>,
+    /// Upgrade in place without writing a backup
+    #[arg(long)]
+    no_backup: bool,
+    /// Only report what the upgrade would do; the file is only read
+    #[arg(long, conflicts_with_all = ["backup", "no_backup"])]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct CompactArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct PutArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Document ID
+    doc_id: String,
+    /// Document body as JSON string
+    body: String,
+    /// Current revision (required for updates)
+    #[arg(long)]
+    rev: Option<String>,
+    /// Auto-fetch current revision before updating (upsert)
+    #[arg(long, short)]
+    force: bool,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct DeleteArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Document ID
+    doc_id: String,
+    /// Current revision (required)
+    #[arg(long)]
+    rev: String,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct PostArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Document body as JSON string
+    body: String,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
+}
+
+#[derive(Args)]
+struct ImportArgs {
+    /// Path to the .redb file
+    path: String,
+    /// Path to the JSON file to import (array of docs, each with "_id")
+    file: String,
+    /// Database name (defaults to filename without extension)
+    #[arg(long)]
+    db_name: Option<String>,
 }
 
 fn infer_db_name(path: &str) -> String {
@@ -570,19 +609,19 @@ fn main() {
 
 async fn run(cli: Cli) -> rouchdb::Result<()> {
     match cli.command {
-        Commands::Info { path, db_name } => {
+        Commands::Info(InfoArgs { path, db_name }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let info = db.info().await?;
             print_json(&serde_json::to_value(&info).unwrap(), cli.pretty);
         }
 
-        Commands::Get {
+        Commands::Get(GetArgs {
             path,
             doc_id,
             rev,
             conflicts,
             db_name,
-        } => {
+        }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let doc = db
                 .get_with_opts(
@@ -597,7 +636,7 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             print_json(&doc.to_json(), cli.pretty);
         }
 
-        Commands::AllDocs {
+        Commands::AllDocs(AllDocsArgs {
             path,
             include_docs,
             start_key,
@@ -606,7 +645,7 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             skip,
             descending,
             db_name,
-        } => {
+        }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let response = db
                 .all_docs(AllDocsOptions {
@@ -622,7 +661,7 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             print_json(&serde_json::to_value(&response).unwrap(), cli.pretty);
         }
 
-        Commands::Find {
+        Commands::Find(FindArgs {
             path,
             selector,
             fields,
@@ -630,7 +669,7 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             limit,
             skip,
             db_name,
-        } => {
+        }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let selector: serde_json::Value = parse_json(&selector, "invalid selector JSON")?;
             let sort = sort
@@ -661,14 +700,14 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             );
         }
 
-        Commands::Changes {
+        Commands::Changes(ChangesArgs {
             path,
             since,
             limit,
             include_docs,
             descending,
             db_name,
-        } => {
+        }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let response = db
                 .changes(ChangesOptions {
@@ -682,7 +721,7 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             print_json(&serde_json::to_value(&response).unwrap(), cli.pretty);
         }
 
-        Commands::Dump { path, db_name } => {
+        Commands::Dump(DumpArgs { path, db_name }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let all = db.all_docs(AllDocsOptions::new()).await?;
 
@@ -740,13 +779,13 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             print_json(&serde_json::Value::Array(docs), cli.pretty);
         }
 
-        Commands::Replicate {
+        Commands::Replicate(ReplicateArgs {
             source,
             target,
             selector,
             source_name,
             target_name,
-        } => {
+        }) => {
             let source_db = open_source_or_target(&source, source_name.as_deref(), true);
             let target_db = open_source_or_target(&target, target_name.as_deref(), false);
 
@@ -787,12 +826,12 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             }
         }
 
-        Commands::Migrate {
+        Commands::Migrate(MigrateArgs {
             path,
             backup,
             no_backup,
             dry_run,
-        } => {
+        }) => {
             let report = if dry_run {
                 RedbAdapter::inspect_upgrade(&path)?
             } else if no_backup {
@@ -805,20 +844,20 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             println!("{}", report);
         }
 
-        Commands::Compact { path, db_name } => {
+        Commands::Compact(CompactArgs { path, db_name }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             db.compact().await?;
             print_json(&serde_json::json!({"ok": true}), cli.pretty);
         }
 
-        Commands::Put {
+        Commands::Put(PutArgs {
             path,
             doc_id,
             body,
             rev,
             force,
             db_name,
-        } => {
+        }) => {
             let db = open_db(&path, db_name.as_deref());
             let data: serde_json::Value = parse_json(&body, "invalid JSON body")?;
 
@@ -853,12 +892,12 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             );
         }
 
-        Commands::Delete {
+        Commands::Delete(DeleteArgs {
             path,
             doc_id,
             rev,
             db_name,
-        } => {
+        }) => {
             let db = open_existing_db(&path, db_name.as_deref());
             let result = db.remove(&doc_id, &rev).await?;
             check_doc_result(&result)?;
@@ -872,11 +911,11 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             );
         }
 
-        Commands::Post {
+        Commands::Post(PostArgs {
             path,
             body,
             db_name,
-        } => {
+        }) => {
             let db = open_db(&path, db_name.as_deref());
             let data: serde_json::Value = parse_json(&body, "invalid JSON body")?;
 
@@ -892,11 +931,11 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             );
         }
 
-        Commands::Import {
+        Commands::Import(ImportArgs {
             path,
             file,
             db_name,
-        } => {
+        }) => {
             let db = open_db(&path, db_name.as_deref());
             let text = std::fs::read(&file).map_err(|e| {
                 rouchdb::RouchError::BadRequest(format!("cannot read file '{}': {}", file, e))
