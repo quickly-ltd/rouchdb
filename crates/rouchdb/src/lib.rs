@@ -1302,6 +1302,12 @@ impl Database {
     ///
     /// On an `http()` database these are the server's JSON indexes (none if
     /// the server cannot be reached).
+    ///
+    /// CouchDB lists indexes from a cache that it refreshes just after it
+    /// has answered a write, so for a few milliseconds the list can miss an
+    /// index that was just created or still have one that was just deleted.
+    /// `delete_index` looks the index up in the same list. Retry for a short
+    /// time if you need to see your own change.
     pub async fn get_indexes(&self) -> Vec<IndexInfo> {
         if let Some(ref remote) = self.remote {
             let mut result: Vec<IndexInfo> = remote_indexes(remote)
