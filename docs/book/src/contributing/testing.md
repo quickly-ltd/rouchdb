@@ -313,6 +313,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs these jobs on every pull reques
 | Check & Lint | `cargo fmt --check`, every `#[ignore]` has a known reason, `cargo clippy --all-targets -D warnings`, and the TLS feature combinations |
 | Tests | `cargo test --workspace --no-fail-fast` (including the README examples as doctests) |
 | CouchDB integration tests | `scripts/test-couchdb.sh` against a `couchdb:3.5.1` service container (account lockout off), the non-blocking `scripts/test-blocked.sh` xfail check, and a check that no database was left behind |
+| PouchDB compatibility (T1-T9) | `npm ci`, a release build of `rouchdb-server`, then `run-tests.sh`: PouchDB 9 replicating with the server in the nine scenarios of `pouchdb-tests/`. The job summary lists each scenario's status and duration; the `pouchdb-results` artifact has the JSON results and server logs |
 | Benchmarks (build + smoke run) | `cargo bench --no-run`, then every benchmark once in criterion's `--test` mode on 1000 documents |
 | MSRV (1.88) | `cargo check --all-targets --all-features` on Rust 1.88 |
 | Clippy on stable/beta | Non-blocking early warning about lints from newer toolchains |

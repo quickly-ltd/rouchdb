@@ -50,6 +50,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 ### CI and tooling
 
 - The "Mutants in the diff" workflow (`mutants.yml`) no longer runs on pull requests, because it took too long. `cargo mutants` can still be run locally (see the testing guide).
+- The PouchDB 9 scenarios T1–T9 (`run-tests.sh`) run as a blocking CI job on every pull request.
 
 ## [0.5.1] - 2026-09-30
 

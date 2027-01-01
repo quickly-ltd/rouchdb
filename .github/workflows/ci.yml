@@ -192,6 +192,79 @@ jobs:
             exit 1
           fi
 
+  # PouchDB 9 (npm) replicating with the rouchdb-server binary: push, pull,
+  # live sync, tombstones, conflicts, checkpoints and the two scale runs
+  # (pouchdb-tests/, each on its own server and temporary database).
+  pouchdb:
+    name: PouchDB compatibility (T1-T9)
+    runs-on: ubuntu-latest
+    # Measured locally (8 cores): 2m16s cold release build, 1m40s of scenarios,
+    # 90 s of it T4's live sync. 20 minutes leaves room for a cold build on a
+    # slower runner plus the scenario step's own 10-minute limit.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install PouchDB
+        run: npm ci
+
+      - name: Build the server
+        run: cargo build --release --locked -p rouchdb-server
+
+      # Its own limit, below the job's: a hung scenario fails this step and
+      # the results are still reported and uploaded.
+      - name: Run the PouchDB scenarios
+        id: scenarios
+        timeout-minutes: 10
+        env:
+          ROUCHDB_SERVER_BIN: ${{ github.workspace }}/target/release/rouchdb-server
+        run: bash run-tests.sh
+
+      # run-tests.sh only prints how many scenarios failed. The exit code is
+      # what it counts; the status and duration come from the scenario itself.
+      - name: Report each scenario
+        if: always() && steps.scenarios.outcome != 'skipped'
+        run: |
+          {
+            echo '## PouchDB scenarios'
+            echo
+            echo '| Scenario | Status | Exit code | Duration (ms) |'
+            echo '|----------|--------|-----------|---------------|'
+            for n in 1 2 3 4 5 6 7 8 9; do
+              result="test-results/t$n.json"
+              code=$(cat "test-results/t$n.exit" 2>/dev/null || echo '-')
+              row=$(jq -r --arg n "T$n" --arg code "$code" \
+                '"| \(.test // $n) | \(.status) | \($code) | \(.duration_ms // "-") |"' \
+                "$result" 2>/dev/null || true)
+              echo "${row:-| T$n | no result | $code | - |}"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          for n in 1 2 3 4 5 6 7 8 9; do
+            if [ "$(cat "test-results/t$n.exit" 2>/dev/null)" != 0 ]; then
+              echo "::group::T$n output"
+              tail -n 50 "test-results/t$n.json" "test-results/t$n.stderr" "test-results/t$n-server.log" 2>/dev/null || true
+              echo '::endgroup::'
+            fi
+          done
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pouchdb-results-${{ github.sha }}
+          path: test-results
+          if-no-files-found: ignore
+
   bench:
     name: Benchmarks (build + smoke run)
     runs-on: ubuntu-latest
