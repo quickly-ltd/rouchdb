@@ -9,11 +9,12 @@
 mod common;
 
 use std::future::Future;
+use std::time::Duration;
 
 use common::unique_remote_db;
 use rouchdb::{
-    BulkDocsOptions, Database, Document, FindOptions, IndexDefinition, ReduceFn, SortField,
-    ViewQueryOptions, query_view,
+    BulkDocsOptions, Database, Document, FindOptions, IndexDefinition, ReduceFn, RouchError,
+    SortField, ViewQueryOptions, query_view,
 };
 use serde_json::{Value, json};
 
@@ -1426,6 +1427,24 @@ async fn views_match_couchdb() {
     .await;
 }
 
+/// Wait until CouchDB lists no JSON index, panicking if that takes 10 s.
+///
+/// `GET _index` may still list an index just after its `DELETE` succeeded.
+/// CouchDB serves the list from its `ddoc_cache` (`mango_idx:list/1`), and
+/// `couch_db_updater` answers the write before it sends that cache an
+/// asynchronous refresh. By then the design document is already deleted;
+/// only the list lags, by milliseconds (seen with CouchDB 3.5.1).
+async fn wait_until_no_indexes(remote: &Database) {
+    let gone = async {
+        while !remote.get_indexes().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .expect("CouchDB still lists the index 10 s after it was deleted");
+}
+
 #[tokio::test]
 #[ignore = "requires CouchDB"]
 async fn http_database_runs_mango_on_couchdb() {
@@ -1538,8 +1557,11 @@ async fn http_database_runs_mango_on_couchdb() {
         );
 
         remote.delete_index("idx-name").await.unwrap();
-        assert!(remote.get_indexes().await.is_empty());
-        assert!(remote.delete_index("idx-name").await.is_err());
+        wait_until_no_indexes(&remote).await;
+        assert!(matches!(
+            remote.delete_index("idx-name").await,
+            Err(RouchError::NotFound(_))
+        ));
     })
     .await;
 }
