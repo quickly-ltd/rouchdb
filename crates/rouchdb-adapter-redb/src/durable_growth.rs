@@ -12,13 +12,16 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use redb::backends::FileBackend;
 use redb::{Builder, Database, DatabaseError, StorageBackend};
 
+use crate::store_file::StoreFile;
+
 /// A [`StorageBackend`] that has made a larger length durable when `set_len` returns.
 #[derive(Debug)]
-struct DurableGrowth<B>(B);
+pub(crate) struct DurableGrowth<B>(pub(crate) B);
 
 impl<B: StorageBackend> StorageBackend for DurableGrowth<B> {
     fn len(&self) -> io::Result<u64> {
@@ -49,15 +52,26 @@ impl<B: StorageBackend> StorageBackend for DurableGrowth<B> {
     }
 }
 
+/// Lock `file` and make it a database file.
+fn store_file(file: fs::File) -> Result<Arc<StoreFile>, DatabaseError> {
+    Ok(StoreFile::new(Box::new(DurableGrowth(FileBackend::new(
+        file,
+    )?)))?)
+}
+
 /// [`Builder::create`]: open the file at `path`, creating it if needed.
-pub(crate) fn create(builder: &Builder, path: &Path) -> Result<Database, DatabaseError> {
+pub(crate) fn create(
+    builder: &Builder,
+    path: &Path,
+) -> Result<(Database, Arc<StoreFile>), DatabaseError> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)?;
-    builder.create_with_backend(DurableGrowth(FileBackend::new(file)?))
+    let file = store_file(file)?;
+    Ok((file.open(builder)?, file))
 }
 
 /// [`Builder::open`]: open an existing database. Like redb, refuses an empty
@@ -67,7 +81,7 @@ pub(crate) fn open(builder: &Builder, path: &Path) -> Result<Database, DatabaseE
     if file.metadata()?.len() == 0 {
         return Err(io::Error::from(io::ErrorKind::InvalidData).into());
     }
-    builder.create_with_backend(DurableGrowth(FileBackend::new(file)?))
+    store_file(file)?.open(builder)
 }
 
 #[cfg(test)]

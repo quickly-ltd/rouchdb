@@ -375,6 +375,28 @@ Used during replication:
 - **Isolation.** Reads (`begin_read`) see a consistent snapshot and are not
   blocked by writes.
 
+## When the Disk Is Full
+
+redb refuses every read and write after an I/O error until the database is
+opened again. For a full disk (or quota) the adapter does that itself, on the
+file it already holds locked (`store_file.rs`):
+
+- The write that did not fit returns an error and nothing of it is kept: the
+  header that makes a commit count is written only after all its pages were
+  accepted, and the last commit's header and file length are put back. Every
+  write that returned successfully is still there.
+- Reads continue while the disk is full. redb's recovery scans the file (about
+  0.3 s for 540 MB from a warm page cache) and its few writes stay in memory
+  until the next write transaction, so it needs no free space. A read that was
+  running at the moment of the failure can return an error once.
+- Writes succeed again once there is space, without reopening the database. For
+  four times as long as the recovery took (30 seconds at most) they are refused
+  without being tried, so that a database that stays full does not spend its
+  time recovering.
+
+After any other I/O error the disk itself is suspect, and every operation
+returns an error until the program opens the database again.
+
 ## Compaction, Purge and Destroy
 
 - `compact()` keeps only the bodies of leaf revisions (marking the others

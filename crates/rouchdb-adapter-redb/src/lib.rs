@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use redb::{Database, ReadableTable, TableDefinition};
@@ -36,7 +37,9 @@ macro_rules! db_err {
 
 // After `db_err!`, which it uses.
 mod durable_growth;
+mod store_file;
 mod upgrade;
+use store_file::StoreFile;
 pub use upgrade::{
     DiscardedRevision, OpenOptions, REPORT_SAMPLE, StoredFormat, UpgradePolicy, UpgradeReport,
 };
@@ -381,22 +384,44 @@ fn in_tree(tree: &RevTree, rev: &str) -> bool {
 ///
 /// redb is a synchronous engine (commits fsync), so every operation runs on
 /// Tokio's blocking thread pool instead of an async worker thread.
+///
+/// # When the disk is full
+///
+/// A write that does not fit on the disk fails, and nothing of it is kept.
+/// The database stays usable: reads continue, and writes succeed again once
+/// there is space, without reopening the file. Going back to the last commit
+/// takes a scan of the file, so after such a failure writes are refused
+/// without being tried for a short while (in proportion to that time, 30
+/// seconds at most). After any other I/O error every operation fails until the
+/// database is closed and opened again.
 pub struct RedbAdapter {
-    inner: Arc<Inner>,
+    shared: Arc<Shared>,
     rev_limit: u64,
     upgrade_report: Option<Arc<UpgradeReport>>,
 }
 
+struct Shared {
+    /// Every operation holds it for reading; going back to the last commit
+    /// after the disk was full takes it for writing.
+    inner: RwLock<Inner>,
+    file: Arc<StoreFile>,
+    /// The sender of `Inner::notices`, for `subscribe`, which must not block.
+    notices: broadcast::Sender<ChangeNotice>,
+    /// Serializes writers before they reach redb (which would otherwise park
+    /// one blocking thread per waiting writer).
+    write_lock: Mutex<()>,
+}
+
 struct Inner {
-    db: Database,
+    /// `None` after the disk was full, until the file is open again.
+    db: Option<Database>,
+    /// Until when nothing that needs disk space is tried again.
+    full_until: Option<Instant>,
     name: String,
     /// Hex MD5 of the file's canonical path when it was opened: part of
     /// [`Adapter::id`], so a copy of the file (same persisted uuid) is a
     /// different database for replication.
     location: String,
-    /// Serializes writers before they reach redb (which would otherwise park
-    /// one blocking thread per waiting writer).
-    write_lock: Mutex<()>,
     /// Change notifications, sent once a write is committed.
     notices: broadcast::Sender<ChangeNotice>,
 }
@@ -463,18 +488,31 @@ impl RedbAdapter {
     /// error leaves behind). **Read [`RedbAdapter::upgrade`] about the first
     /// compaction afterwards.**
     pub fn open_with(path: impl AsRef<Path>, name: &str, options: OpenOptions) -> Result<Self> {
-        let (db, upgrade_report) = upgrade::open_database(path.as_ref(), &options)?;
+        let (db, file, upgrade_report) = upgrade::open_database(path.as_ref(), &options)?;
         Ok(Self {
-            inner: Arc::new(Inner {
-                db,
-                name: name.to_string(),
-                location: location_hash(path.as_ref()),
+            upgrade_report: upgrade_report.map(Arc::new),
+            ..Self::new(db, file, name, location_hash(path.as_ref()))
+        })
+    }
+
+    fn new(db: Database, file: Arc<StoreFile>, name: &str, location: String) -> Self {
+        let (notices, _) = broadcast::channel(NOTICE_CAPACITY);
+        Self {
+            shared: Arc::new(Shared {
+                inner: RwLock::new(Inner {
+                    db: Some(db),
+                    full_until: None,
+                    name: name.to_string(),
+                    location,
+                    notices: notices.clone(),
+                }),
+                file,
+                notices,
                 write_lock: Mutex::new(()),
-                notices: broadcast::channel(NOTICE_CAPACITY).0,
             }),
             rev_limit: DEFAULT_REV_LIMIT,
-            upgrade_report: upgrade_report.map(Arc::new),
-        })
+            upgrade_report: None,
+        }
     }
 
     /// Upgrade a file written by an older rouchdb to the current format,
@@ -568,14 +606,7 @@ impl RedbAdapter {
         F: FnOnce(&Inner) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let inner = self.inner.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle
-                .spawn_blocking(move || f(&inner))
-                .await
-                .map_err(|e| RouchError::DatabaseError(format!("storage task failed: {}", e)))?,
-            Err(_) => f(&inner),
-        }
+        self.run_blocking(move |shared| shared.read(f)).await
     }
 
     /// Like `run`, for operations that write: writers queue on an async
@@ -585,8 +616,80 @@ impl RedbAdapter {
         F: FnOnce(&Inner) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let _guard = self.inner.write_lock.lock().await;
-        self.run(f).await
+        let _guard = self.shared.write_lock.lock().await;
+        self.run_blocking(move |shared| shared.write(f)).await
+    }
+
+    async fn run_blocking<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Shared) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let shared = self.shared.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle
+                .spawn_blocking(move || f(&shared))
+                .await
+                .map_err(|e| RouchError::DatabaseError(format!("storage task failed: {}", e)))?,
+            Err(_) => f(&shared),
+        }
+    }
+}
+
+/// After the disk was full, nothing that needs space is tried for this many
+/// times what going back to the last commit took (readers wait meanwhile)...
+const FULL_PAUSE_FACTOR: u32 = 4;
+/// ...but never for longer than this.
+const MAX_FULL_PAUSE: Duration = Duration::from_secs(30);
+
+impl Shared {
+    fn read<T>(&self, f: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.recover()?;
+        f(&self.inner())
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.recover()?;
+        let result = {
+            let inner = self.inner();
+            inner.check_not_full()?;
+            f(&inner)
+        };
+        // Recover here rather than in the next operation, so that it is over
+        // before this write's caller hears about the failure. If it fails
+        // too, the next operation tries again and reports it.
+        let _ = self.recover();
+        result
+    }
+
+    fn inner(&self) -> std::sync::RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// If the disk was full, go back to the last commit (see `store_file`).
+    fn recover(&self) -> Result<()> {
+        if !self.file.is_full() && self.inner().db.is_some() {
+            return Ok(());
+        }
+        let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if inner.db.is_none() {
+            inner.check_not_full()?;
+        } else if !self.file.is_full() {
+            return Ok(()); // Another operation recovered it meanwhile.
+        }
+        // redb refuses to touch the file after the failure, so closing the
+        // failed database writes nothing.
+        inner.db = None;
+        let started = Instant::now();
+        let reopened = self.file.reopen(&redb::Builder::new());
+        let pause = (started.elapsed() * FULL_PAUSE_FACTOR).min(MAX_FULL_PAUSE);
+        inner.full_until = Some(Instant::now() + pause);
+        inner.db = Some(reopened.map_err(|e| {
+            RouchError::DatabaseError(format!(
+                "the disk was full and the database could not be opened again: {e}"
+            ))
+        })?);
+        Ok(())
     }
 }
 
@@ -959,7 +1062,7 @@ impl Adapter for RedbAdapter {
     }
 
     fn subscribe(&self) -> Option<broadcast::Receiver<ChangeNotice>> {
-        Some(self.inner.notices.subscribe())
+        Some(self.shared.notices.subscribe())
     }
 
     async fn get_security(&self) -> Result<SecurityDocument> {
@@ -973,6 +1076,31 @@ impl Adapter for RedbAdapter {
 
 /// The storage operations, run synchronously (see `RedbAdapter::run`).
 impl Inner {
+    /// Refuse an operation that needs disk space if the disk was full a
+    /// moment ago.
+    fn check_not_full(&self) -> Result<()> {
+        match self.full_until {
+            Some(until) if Instant::now() < until => Err(RouchError::DatabaseError(
+                "the disk is full: try again once there is free space".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn db(&self) -> Result<&Database> {
+        self.db.as_ref().ok_or_else(|| {
+            RouchError::DatabaseError("the disk is full and the database is closed".into())
+        })
+    }
+
+    fn begin_read(&self) -> Result<redb::ReadTransaction> {
+        db_err!(self.db()?.begin_read())
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction> {
+        db_err!(self.db()?.begin_write())
+    }
+
     /// Commit a write transaction, then announce the changes it recorded
     /// after sequence `since` to the subscribers (read from the transaction
     /// before it commits, only when someone listens).
@@ -995,7 +1123,7 @@ impl Inner {
     fn info(&self) -> Result<DbInfo> {
         // Counts and update_seq live in one metadata record, so they always
         // reflect the same committed state without scanning documents.
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let meta = read_meta(&db_err!(read_txn.open_table(META_TABLE))?)?;
 
         Ok(DbInfo::new(
@@ -1010,7 +1138,7 @@ impl Inner {
     /// The database's persisted uuid (renewed by `destroy()`) and the hash
     /// of its location.
     fn id(&self) -> Result<String> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let uuid = read_meta(&db_err!(read_txn.open_table(META_TABLE))?)?.db_uuid;
         Ok(format!("{uuid}-{}", self.location))
     }
@@ -1023,7 +1151,7 @@ impl Inner {
         }
 
         let requested = opts.rev.as_deref().map(canonical_rev).transpose()?;
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         if let Some(local) = local_doc_id(id) {
             let table = db_err!(read_txn.open_table(LOCAL_TABLE))?;
             return match db_err!(table.get(local))? {
@@ -1120,7 +1248,7 @@ impl Inner {
         opts: BulkDocsOptions,
         rev_limit: u64,
     ) -> Result<Vec<DocResult>> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
 
         let mut results = Vec::with_capacity(docs.len());
 
@@ -1149,7 +1277,7 @@ impl Inner {
     }
 
     fn all_docs(&self, opts: AllDocsOptions) -> Result<AllDocsResponse> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let doc_table = db_err!(read_txn.open_table(DOC_TABLE))?;
         let rev_table = db_err!(read_txn.open_table(REV_DATA_TABLE))?;
 
@@ -1293,7 +1421,7 @@ impl Inner {
     /// documents they point to are read.
     fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
         let start = since.as_num().saturating_add(1);
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let changes_table = db_err!(read_txn.open_table(CHANGES_TABLE))?;
         let range = match before.map(|seq| seq.as_num()) {
             Some(end) if end <= start => return Ok(0),
@@ -1309,7 +1437,7 @@ impl Inner {
     }
 
     fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         // `limit: 0` is no change at all (CouchDB): the feed stays at `since`,
         // or at the current sequence when descending.
         if opts.limit == Some(0) {
@@ -1420,7 +1548,7 @@ impl Inner {
     }
 
     fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let doc_table = db_err!(read_txn.open_table(DOC_TABLE))?;
 
         let mut results = HashMap::new();
@@ -1436,7 +1564,7 @@ impl Inner {
     }
 
     fn bulk_get(&self, docs: Vec<BulkGetItem>) -> Result<BulkGetResponse> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let doc_table = db_err!(read_txn.open_table(DOC_TABLE))?;
         let rev_table = db_err!(read_txn.open_table(REV_DATA_TABLE))?;
         let att_table = db_err!(read_txn.open_table(ATTACHMENT_TABLE))?;
@@ -1518,7 +1646,7 @@ impl Inner {
         content_type: &str,
         rev_limit: u64,
     ) -> Result<DocResult> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         let mut meta = read_meta(&db_err!(write_txn.open_table(META_TABLE))?)?;
         let since = meta.update_seq;
 
@@ -1558,7 +1686,7 @@ impl Inner {
         att_id: &str,
         opts: GetAttachmentOptions,
     ) -> Result<Vec<u8>> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let doc_table = db_err!(read_txn.open_table(DOC_TABLE))?;
         let rev_table = db_err!(read_txn.open_table(REV_DATA_TABLE))?;
         let att_table = db_err!(read_txn.open_table(ATTACHMENT_TABLE))?;
@@ -1591,7 +1719,7 @@ impl Inner {
         rev: &str,
         rev_limit: u64,
     ) -> Result<DocResult> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         let mut meta = read_meta(&db_err!(write_txn.open_table(META_TABLE))?)?;
         let since = meta.update_seq;
 
@@ -1634,7 +1762,7 @@ impl Inner {
     }
 
     fn get_local(&self, id: &str) -> Result<serde_json::Value> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let table = db_err!(read_txn.open_table(LOCAL_TABLE))?;
         let guard = db_err!(table.get(id))?
             .ok_or_else(|| RouchError::NotFound(format!("_local/{}", id)))?;
@@ -1643,7 +1771,7 @@ impl Inner {
 
     fn put_local(&self, id: &str, doc: serde_json::Value) -> Result<()> {
         rouchdb_core::json::check_document_depth(&doc)?;
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         {
             let mut table = db_err!(write_txn.open_table(LOCAL_TABLE))?;
             let bytes = serde_json::to_vec(&doc)?;
@@ -1654,7 +1782,7 @@ impl Inner {
     }
 
     fn remove_local(&self, id: &str) -> Result<()> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         {
             let mut table = db_err!(write_txn.open_table(LOCAL_TABLE))?;
             db_err!(table.remove(id))?
@@ -1665,7 +1793,7 @@ impl Inner {
     }
 
     fn compact(&self) -> Result<()> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         {
             let mut doc_table = db_err!(write_txn.open_table(DOC_TABLE))?;
             let mut rev_table = db_err!(write_txn.open_table(REV_DATA_TABLE))?;
@@ -1715,7 +1843,7 @@ impl Inner {
     }
 
     fn destroy(&self) -> Result<()> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
 
         // Delete all tables in O(1) instead of draining entries one by one.
         // The format guard is never deleted: a destroyed database is still
@@ -1741,7 +1869,7 @@ impl Inner {
     }
 
     fn purge(&self, req: HashMap<String, Vec<String>>) -> Result<PurgeResponse> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         let mut meta = read_meta(&db_err!(write_txn.open_table(META_TABLE))?)?;
         let since = meta.update_seq;
         let mut purged = HashMap::new();
@@ -1803,7 +1931,7 @@ impl Inner {
     }
 
     fn get_security(&self) -> Result<SecurityDocument> {
-        let read_txn = db_err!(self.db.begin_read())?;
+        let read_txn = self.begin_read()?;
         let table = db_err!(read_txn.open_table(META_TABLE))?;
         match db_err!(table.get(SECURITY_KEY))? {
             Some(guard) => Ok(serde_json::from_slice(guard.value())?),
@@ -1812,7 +1940,7 @@ impl Inner {
     }
 
     fn put_security(&self, doc: SecurityDocument) -> Result<()> {
-        let write_txn = db_err!(self.db.begin_write())?;
+        let write_txn = self.begin_write()?;
         {
             let mut table = db_err!(write_txn.open_table(META_TABLE))?;
             let bytes = serde_json::to_vec(&doc)?;
@@ -2261,7 +2389,7 @@ mod tests {
         assert!(db.get_security().await.unwrap().admins.names.is_empty());
         // Every table is empty again, including the attachment store.
         use redb::ReadableTableMetadata;
-        let txn = db.inner.db.begin_read().unwrap();
+        let txn = db.shared.inner().begin_read().unwrap();
         for table in [DOC_TABLE, REV_DATA_TABLE, LOCAL_TABLE, ATTACHMENT_TABLE] {
             assert!(txn.open_table(table).unwrap().is_empty().unwrap());
         }
@@ -2601,7 +2729,7 @@ mod tests {
             seq,
         })
         .unwrap();
-        let txn = db.inner.db.begin_write().unwrap();
+        let txn = db.shared.inner().begin_write().unwrap();
         {
             let mut t = txn.open_table(DOC_TABLE).unwrap();
             t.insert(id, bytes.as_slice()).unwrap();
@@ -2612,7 +2740,7 @@ mod tests {
     /// Turn a file into the layout of rouchdb <= 0.4: no format guard, and
     /// `meta` as the record of an unguarded `metadata` table.
     fn make_legacy(db: &RedbAdapter, meta: &[u8]) {
-        let txn = db.inner.db.begin_write().unwrap();
+        let txn = db.shared.inner().begin_write().unwrap();
         txn.delete_table(upgrade::GUARD_TABLE).unwrap();
         txn.delete_table(META_TABLE).unwrap();
         txn.open_table(upgrade::LEGACY_META_TABLE)
@@ -2634,7 +2762,7 @@ mod tests {
     }
 
     fn raw_record(db: &RedbAdapter, id: &str) -> Vec<u8> {
-        let txn = db.inner.db.begin_read().unwrap();
+        let txn = db.shared.inner().begin_read().unwrap();
         let t = txn.open_table(DOC_TABLE).unwrap();
         t.get(id).unwrap().unwrap().value().to_vec()
     }
@@ -2662,7 +2790,7 @@ mod tests {
             let db = RedbAdapter::open(&path, "legacy").unwrap();
             for (id, len) in docs {
                 write_legacy_record(&db, id, &linear_tree(len), len);
-                let txn = db.inner.db.begin_write().unwrap();
+                let txn = db.shared.inner().begin_write().unwrap();
                 {
                     let mut t = txn.open_table(REV_DATA_TABLE).unwrap();
                     let rd = serde_json::to_vec(
@@ -2730,7 +2858,7 @@ mod tests {
         .await
         .unwrap();
         {
-            let txn = db.inner.db.begin_write().unwrap();
+            let txn = db.shared.inner().begin_write().unwrap();
             {
                 let mut t = txn.open_table(DOC_TABLE).unwrap();
                 t.insert("d", &b"{not json"[..]).unwrap();
@@ -2854,7 +2982,7 @@ mod tests {
             .unwrap();
         }
         {
-            let txn = db.inner.db.begin_write().unwrap();
+            let txn = db.shared.inner().begin_write().unwrap();
             {
                 let mut t = txn.open_table(DOC_TABLE).unwrap();
                 t.insert("zzz", &b"{corrupt"[..]).unwrap();
@@ -2957,7 +3085,7 @@ mod tests {
             let tree = linear_tree(2);
             let rev = format!("2-{:032x}", 2);
             write_legacy_record(&db, "d", &tree, 1);
-            let txn = db.inner.db.begin_write().unwrap();
+            let txn = db.shared.inner().begin_write().unwrap();
             {
                 let mut revs = txn.open_table(REV_DATA_TABLE).unwrap();
                 let rd = serde_json::json!({
@@ -2983,7 +3111,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bytes, b"legacy bytes");
-        let txn = db.inner.db.begin_read().unwrap();
+        let txn = db.shared.inner().begin_read().unwrap();
         let atts = txn.open_table(ATTACHMENT_TABLE).unwrap();
         assert!(atts.get("d\0a.txt").unwrap().is_none());
         assert!(atts.get(digest.as_str()).unwrap().is_some());
@@ -3050,13 +3178,13 @@ mod tests {
     }
 
     fn put_raw(db: &RedbAdapter, table: TableDefinition<&str, &[u8]>, key: &str, value: &[u8]) {
-        let txn = db.inner.db.begin_write().unwrap();
+        let txn = db.shared.inner().begin_write().unwrap();
         txn.open_table(table).unwrap().insert(key, value).unwrap();
         txn.commit().unwrap();
     }
 
     fn body_keys(db: &RedbAdapter, id: &str) -> Vec<String> {
-        let txn = db.inner.db.begin_read().unwrap();
+        let txn = db.shared.inner().begin_read().unwrap();
         rev_data_keys(&txn.open_table(REV_DATA_TABLE).unwrap(), id).unwrap()
     }
 
