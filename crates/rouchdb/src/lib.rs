@@ -587,31 +587,30 @@ struct MangoIndex {
 }
 
 impl MangoIndex {
-    /// Build an index from the whole changes feed of `adapter`, so it knows
-    /// the sequence it is up to date with.
+    /// Build an index from the live documents of `adapter`.
+    ///
+    /// Its sequence is the one from before the documents were read: whatever
+    /// is written during the build comes after it in the changes feed, so the
+    /// first query applies it (again, if the build already saw it).
     async fn build(adapter: &dyn Adapter, def: IndexDefinition) -> Result<MangoIndex> {
         loop {
             let identity = adapter.id().await?;
-            let changes = adapter
-                .changes(ChangesOptions {
-                    include_docs: true,
-                    ..Default::default()
-                })
-                .await?;
-            // A reset while the feed was read: read the new database.
-            if adapter.id().await? != identity {
-                continue;
+            let last_seq = adapter.info().await?.update_seq;
+            let built = build_index(adapter, &def).await?;
+            // A reset while the documents were read: read the new database.
+            if adapter.id().await? == identity {
+                return Ok(MangoIndex {
+                    built,
+                    last_seq,
+                    identity,
+                });
             }
-            let mut built = BuiltIndex::new(def);
-            built.apply_changes(&changes.results);
-            return Ok(MangoIndex {
-                built,
-                last_seq: changes.last_seq,
-                identity,
-            });
         }
     }
 }
+
+/// Changes an index applies at a time, with their documents in memory.
+const INDEX_CHANGES_PAGE: u64 = 5000;
 
 /// Key of an index whose first field the selector constrains (the one with
 /// the smallest name, then design document, if several are usable).
@@ -1200,6 +1199,7 @@ impl Database {
                 .adapter
                 .changes(ChangesOptions {
                     since: since.clone(),
+                    limit: Some(INDEX_CHANGES_PAGE),
                     include_docs: true,
                     ..Default::default()
                 })
@@ -1240,6 +1240,9 @@ impl Database {
             }
             index.built.apply_changes(&changes.results);
             index.last_seq = changes.last_seq;
+            if changes.results.len() as u64 >= INDEX_CHANGES_PAGE {
+                continue;
+            }
             return Ok(Some(index.built.find_matching(selector)));
         }
     }

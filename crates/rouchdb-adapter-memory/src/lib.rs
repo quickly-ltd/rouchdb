@@ -48,7 +48,7 @@ struct Inner {
     /// before and after `destroy()`, never share replication checkpoints.
     uuid: String,
     /// Documents keyed by ID.
-    docs: HashMap<String, StoredDoc>,
+    docs: BTreeMap<String, StoredDoc>,
     /// Sequence counter (monotonically increasing).
     update_seq: u64,
     /// Changes log: seq -> (doc_id, was_deleted).
@@ -86,7 +86,7 @@ impl MemoryAdapter {
             inner: Arc::new(RwLock::new(Inner {
                 name: name.to_string(),
                 uuid: Uuid::new_v4().to_string(),
-                docs: HashMap::new(),
+                docs: BTreeMap::new(),
                 update_seq: 0,
                 changes: BTreeMap::new(),
                 local_docs: HashMap::new(),
@@ -334,47 +334,43 @@ impl Adapter for MemoryAdapter {
         let inner = self.inner.read().await;
 
         // If specific keys are requested, use those (in request order,
-        // reversed for descending, like CouchDB); otherwise every id, sorted.
-        let target_keys: Vec<String> = if let Some(ref keys) = opts.keys {
-            let mut keys = keys.clone();
-            if opts.descending {
-                keys.reverse();
-            }
-            keys
-        } else if let Some(ref key) = opts.key {
-            vec![key.clone()]
-        } else {
-            let mut doc_ids: Vec<String> = inner.docs.keys().cloned().collect();
-            doc_ids.sort();
-            if opts.descending {
-                doc_ids.reverse();
-            }
-            doc_ids
-        };
+        // reversed for descending, like CouchDB); otherwise every id from
+        // `start_key` on, sorted.
+        let target_keys: Box<dyn Iterator<Item = &String> + Send> =
+            match (&opts.keys, &opts.key, &opts.start_key) {
+                (Some(keys), ..) if opts.descending => Box::new(keys.iter().rev()),
+                (Some(keys), ..) => Box::new(keys.iter()),
+                (None, Some(key), _) => Box::new(std::iter::once(key)),
+                (None, None, None) if opts.descending => Box::new(inner.docs.keys().rev()),
+                (None, None, None) => Box::new(inner.docs.keys()),
+                (None, None, Some(start)) if opts.descending => {
+                    Box::new(inner.docs.range(..=start.clone()).rev().map(|(key, _)| key))
+                }
+                (None, None, Some(start)) => {
+                    Box::new(inner.docs.range(start.clone()..).map(|(key, _)| key))
+                }
+            };
 
+        let skip = opts.skip as usize;
+        let wanted = match opts.limit {
+            Some(limit) => skip.saturating_add(limit as usize),
+            None => usize::MAX,
+        };
         let mut rows = Vec::new();
 
-        for key in &target_keys {
-            // Apply key range filters if no specific keys were given
-            if opts.keys.is_none() && opts.key.is_none() {
-                if let Some(ref start) = opts.start_key
-                    && ((!opts.descending && key.as_str() < start.as_str())
-                        || (opts.descending && key.as_str() > start.as_str()))
-                {
-                    continue;
-                }
-                if let Some(ref end) = opts.end_key {
-                    if opts.inclusive_end {
-                        if (!opts.descending && key.as_str() > end.as_str())
-                            || (opts.descending && key.as_str() < end.as_str())
-                        {
-                            continue;
-                        }
-                    } else if (!opts.descending && key.as_str() >= end.as_str())
-                        || (opts.descending && key.as_str() <= end.as_str())
-                    {
-                        continue;
-                    }
+        for key in target_keys {
+            if rows.len() >= wanted {
+                break;
+            }
+            // Stop at the end of the key range if no specific keys were given
+            if let (None, None, Some(end)) = (&opts.keys, &opts.key, &opts.end_key) {
+                let past_end = if opts.descending {
+                    key < end
+                } else {
+                    key > end
+                };
+                if past_end || (!opts.inclusive_end && key == end) {
+                    break;
                 }
             }
 
@@ -434,23 +430,15 @@ impl Adapter for MemoryAdapter {
 
         // total_rows is the total number of non-deleted documents in the
         // database, independent of key range / key / keys / skip / limit
-        // (CouchDB semantics).
+        // (CouchDB semantics). Every document has one change, which says
+        // whether it is deleted: no revision tree is read.
         let total_rows = inner
-            .docs
+            .changes
             .values()
-            .filter(|stored| {
-                winning_rev(&stored.rev_tree).is_some() && !is_deleted(&stored.rev_tree)
-            })
+            .filter(|(_, deleted)| !deleted)
             .count() as u64;
 
-        // Apply skip and limit
-        let skip = opts.skip as usize;
-        if skip > 0 {
-            rows = rows.into_iter().skip(skip).collect();
-        }
-        if let Some(limit) = opts.limit {
-            rows.truncate(limit as usize);
-        }
+        rows.drain(..skip.min(rows.len()));
 
         let update_seq = if opts.update_seq {
             Some(Seq::Num(inner.update_seq))
