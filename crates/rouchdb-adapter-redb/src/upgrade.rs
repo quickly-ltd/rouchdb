@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use redb::{
     MultimapTableHandle, ReadOnlyTable, ReadTransaction, TableError, TableHandle, WriteTransaction,
@@ -43,6 +44,7 @@ use rouchdb_core::merge::merge_tree;
 use rouchdb_core::rev_tree::root_to_leaf;
 
 use super::*;
+use crate::store_file::StoreFile;
 
 /// The type name of the format guard's values.
 ///
@@ -661,6 +663,19 @@ fn create_current_tables(txn: &WriteTransaction) -> Result<()> {
     Ok(())
 }
 
+/// Make the empty `db` a database of the current format. The tables, the
+/// metadata and the guard are created together: no committed state of the file
+/// lacks the guard.
+pub(crate) fn initialize(db: &Database) -> Result<()> {
+    let txn = db_err!(db.begin_write())?;
+    create_current_tables(&txn)?;
+    write_meta(
+        &mut db_err!(txn.open_table(META_TABLE))?,
+        &MetaRecord::new(),
+    )?;
+    db_err!(txn.commit())
+}
+
 /// Open a database for the upgrade (or the backup) with a small cache: see
 /// [`UPGRADE_CACHE_BYTES`].
 fn open_for_upgrade(path: &Path) -> Result<Database> {
@@ -674,20 +689,12 @@ fn open_for_upgrade(path: &Path) -> Result<Database> {
 pub(crate) fn open_database(
     path: &Path,
     options: &OpenOptions,
-) -> Result<(Database, Option<UpgradeReport>)> {
-    let db = db_err!(durable_growth::create(&redb::Builder::new(), path))?;
+) -> Result<(Database, Arc<StoreFile>, Option<UpgradeReport>)> {
+    let (db, file) = db_err!(durable_growth::create(&redb::Builder::new(), path))?;
     match detect(&db, path)? {
         Detected::Empty => {
-            // The tables, the metadata and the guard are created together:
-            // no committed state of the file lacks the guard.
-            let txn = db_err!(db.begin_write())?;
-            create_current_tables(&txn)?;
-            write_meta(
-                &mut db_err!(txn.open_table(META_TABLE))?,
-                &MetaRecord::new(),
-            )?;
-            db_err!(txn.commit())?;
-            Ok((db, None))
+            initialize(&db)?;
+            Ok((db, file, None))
         }
         Detected::Current { missing_tables, .. } => {
             // Opening a current file writes nothing unless a table is
@@ -697,7 +704,7 @@ pub(crate) fn open_database(
                 create_current_tables(&txn)?;
                 db_err!(txn.commit())?;
             }
-            Ok((db, None))
+            Ok((db, file, None))
         }
         Detected::Unguarded { schema } => {
             let policy = match (&options.upgrade, schema) {
@@ -713,10 +720,10 @@ pub(crate) fn open_database(
             };
             // Upgrade through a handle with a small cache (see
             // UPGRADE_CACHE_BYTES), then reopen with the default one.
-            drop(db);
+            drop((db, file));
             let report = upgrade_file(path, &policy, false)?;
-            let (db, _) = open_database(path, &OpenOptions::new())?;
-            Ok((db, Some(report)))
+            let (db, file, _) = open_database(path, &OpenOptions::new())?;
+            Ok((db, file, Some(report)))
         }
     }
 }
@@ -2386,7 +2393,7 @@ mod tests {
         ));
         // No revision data of the moved documents is left behind.
         {
-            let txn = db.inner.db.begin_read().unwrap();
+            let txn = db.shared.inner().begin_read().unwrap();
             let revs = txn.open_table(REV_DATA_TABLE).unwrap();
             assert!(rev_data_keys(&revs, "_local/cfg").unwrap().is_empty());
             assert!(rev_data_keys(&revs, "_local/gone").unwrap().is_empty());
@@ -2638,7 +2645,7 @@ mod tests {
         }
         assert_eq!(db.info().await.unwrap().doc_count, 4);
         // No upper-case key is left.
-        let txn = db.inner.db.begin_read().unwrap();
+        let txn = db.shared.inner().begin_read().unwrap();
         let revs = txn.open_table(REV_DATA_TABLE).unwrap();
         for entry in revs.iter().unwrap() {
             let (key, _) = entry.unwrap();
@@ -2861,7 +2868,7 @@ mod tests {
             .await
             .unwrap();
             // Back to the development layout: everything in `metadata`.
-            let txn = db.inner.db.begin_write().unwrap();
+            let txn = db.shared.inner().begin_write().unwrap();
             let entries: Vec<(String, Vec<u8>)> = {
                 let meta = txn.open_table(META_TABLE).unwrap();
                 meta.iter()
