@@ -984,6 +984,16 @@ impl Database {
             return self.adapter.changes(opts).await;
         };
         let selector = CompiledSelector::new(selector)?;
+        // No change to match: the adapter knows where the feed stands.
+        if opts.limit == Some(0) {
+            return self
+                .adapter
+                .changes(ChangesOptions {
+                    selector: None,
+                    ..opts
+                })
+                .await;
+        }
         let user_wants_docs = opts.include_docs;
         let limit = opts.limit;
         let since = opts.since.clone();
@@ -2848,6 +2858,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.docs.len(), 100);
+    }
+
+    /// `limit: 0` answers as without a selector: no change, and the feed at
+    /// `since`, or at the current sequence when descending (it was `since`).
+    #[tokio::test]
+    async fn changes_with_selector_and_limit_zero_keep_the_feed_position() {
+        let db = Database::memory("test");
+        for id in ["a", "b", "c"] {
+            db.put(id, serde_json::json!({"n": 1})).await.unwrap();
+        }
+        for (descending, since, last_seq) in [(false, 1, 1), (true, 0, 3), (true, 1, 3)] {
+            let opts = |selector| ChangesOptions {
+                since: Seq::Num(since),
+                descending,
+                limit: Some(0),
+                selector: Some(selector),
+                ..Default::default()
+            };
+            let page = db.changes(opts(serde_json::json!({"n": 1}))).await.unwrap();
+            assert!(page.results.is_empty());
+            assert_eq!(page.last_seq, Seq::Num(last_seq), "descending={descending}");
+            // The selector is still checked.
+            let invalid = db
+                .changes(opts(serde_json::json!({"n": {"$nope": 1}})))
+                .await;
+            assert!(matches!(invalid, Err(RouchError::BadRequest(_))));
+        }
     }
 
     #[tokio::test]
