@@ -384,7 +384,11 @@ file it already holds locked (`store_file.rs`):
 - The write that did not fit returns an error and nothing of it is kept: the
   header that makes a commit count is written only after all its pages were
   accepted, and the last commit's header and file length are put back. Every
-  write that returned successfully is still there.
+  write that returned successfully is still there. One exception: a few file
+  systems report a full disk only when syncing. If the disk then also refuses
+  to sync the old header, a power cut before the next successful write can
+  bring the failed write back, whole. So treat an error as "not stored" while
+  the database is open, and read the document again after a power cut.
 - Reads continue while the disk is full. redb's recovery scans the file (about
   0.3 s for 540 MB from a warm page cache) and its few writes stay in memory
   until the next write transaction, so it needs no free space. A read that was

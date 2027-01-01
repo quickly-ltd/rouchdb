@@ -387,7 +387,9 @@ fn in_tree(tree: &RevTree, rev: &str) -> bool {
 ///
 /// # When the disk is full
 ///
-/// A write that does not fit on the disk fails, and nothing of it is kept.
+/// A write that does not fit on the disk fails, and nothing of it is kept
+/// (after a power cut it can be back, whole, if the disk also refused to sync
+/// the way back to the last commit).
 /// The database stays usable: reads continue, and writes succeed again once
 /// there is space, without reopening the file. Going back to the last commit
 /// takes a scan of the file, so after such a failure writes are refused
@@ -673,6 +675,10 @@ impl Shared {
         }
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         if inner.db.is_none() {
+            if self.file.is_broken() {
+                // What redb answers after such an error.
+                return db_err!(Err(redb::StorageError::PreviousIo));
+            }
             inner.check_not_full()?;
         } else if !self.file.is_full() {
             return Ok(()); // Another operation recovered it meanwhile.

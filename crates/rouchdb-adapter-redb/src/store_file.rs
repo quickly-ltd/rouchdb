@@ -12,9 +12,16 @@
 //! accepted, and remembers the header and the length of the last commit that
 //! was synced. [`StoreFile::reopen`] puts both back, so the file is the last
 //! commit that succeeded, and opens it with redb's own crash recovery. A write
-//! that returned an error is therefore never in the file, and every write that
+//! that returned an error is therefore not in the file, and every write that
 //! succeeded is: its pages were synced and the failed transaction, which redb
 //! never lets overwrite them, is forgotten.
+//!
+//! One case is left where a failed write can come back: some file systems
+//! report a full disk only when syncing, maybe after the new header reached
+//! the disk. The old header is then synced before the write's caller hears
+//! about the failure, but if the disk refuses that too, a power cut (not a
+//! crash of the program) before the next successful write may bring the failed
+//! write back, whole.
 //!
 //! redb's recovery writes a few pages (never documents). They may not fit on a
 //! full disk, so they stay in memory until the next write transaction: reading
@@ -55,11 +62,9 @@ pub(crate) struct StoreFile {
 struct State {
     /// The header redb wrote since the last sync, not yet in the file.
     header: Option<Vec<u8>>,
-    /// The header of the last commit, while a later one may be in the file.
+    /// The header of the last commit, while the disk may hold a later one,
+    /// because syncing that failed.
     last_header: Option<Vec<u8>>,
-    /// Whether the header on the disk may be another one than the last
-    /// commit's, because syncing it failed.
-    header_in_doubt: bool,
     /// The length redb gave the file. The file itself is not resized while
     /// redb recovers, only when the header that says so is written.
     len: u64,
@@ -81,7 +86,6 @@ impl StoreFile {
             state: Mutex::new(State {
                 header: None,
                 last_header: None,
-                header_in_doubt: false,
                 len,
                 last_len: len,
                 reopening: false,
@@ -101,10 +105,16 @@ impl StoreFile {
         self.failure.load(Ordering::Acquire) == FULL
     }
 
+    /// Whether an error that is not about space happened: the file stays as it
+    /// is.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.failure.load(Ordering::Acquire) == BROKEN
+    }
+
     /// Go back to the last commit and open it. The `Database` that failed must
     /// have been dropped.
     pub(crate) fn reopen(self: &Arc<Self>, builder: &Builder) -> Result<Database, DatabaseError> {
-        self.restore_last_commit()?;
+        self.checked(self.restore_last_commit())?;
         let opened = self.open(builder);
         self.state().reopening = false;
         opened
@@ -114,13 +124,17 @@ impl StoreFile {
         let mut state = self.state();
         if let Some(header) = &state.last_header {
             self.file.write(0, header)?;
-            state.last_header = None;
+            // Once it is synced, a power cut cannot bring back the write that
+            // failed. Until then its header may be on the disk.
+            if unless_full(self.file.sync_data(false))? {
+                state.last_header = None;
+            }
         }
-        // Give back the space the failed transaction added, unless a power cut
-        // could bring back its header, which describes the longer file: then
-        // the next commit does it (see `sync`).
-        if !state.header_in_doubt && self.file.len()? > state.last_len {
-            self.file.set_len(state.last_len)?;
+        // Give back the space the failed transaction added, unless the header
+        // on the disk may be the one that describes the longer file: then the
+        // next commit does it (see `sync`).
+        if state.last_header.is_none() && self.file.len()? > state.last_len {
+            unless_full(self.file.set_len(state.last_len))?;
         }
         state.len = state.last_len;
         state.header = None;
@@ -138,10 +152,7 @@ impl StoreFile {
     /// Note the failure of an operation.
     fn checked<T>(&self, result: io::Result<T>) -> io::Result<T> {
         if let Err(e) = &result {
-            let failure = match e.kind() {
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => FULL,
-                _ => BROKEN,
-            };
+            let failure = if is_full(e) { FULL } else { BROKEN };
             self.failure.fetch_max(failure, Ordering::AcqRel);
         }
         result
@@ -151,9 +162,13 @@ impl StoreFile {
         if offset != 0 && !self.has_unwritten.load(Ordering::Acquire) {
             return self.file.read(offset, len);
         }
+        debug_assert_eq!(offset % BLOCK, 0);
         let state = self.state();
-        let in_file = self.file.len()?.saturating_sub(offset).min(len as u64);
-        let mut data = self.file.read(offset, in_file as usize)?;
+        // Recovery may have added pages past the end of the file.
+        let mut data = match self.file.len()?.saturating_sub(offset).min(len as u64) {
+            0 => Vec::new(),
+            in_file => self.file.read(offset, in_file as usize)?,
+        };
         data.resize(len, 0);
         for (block, unwritten) in state.unwritten.range(offset / BLOCK..) {
             let Some(start) = (block * BLOCK).checked_sub(offset) else {
@@ -179,6 +194,7 @@ impl StoreFile {
         if self.has_unwritten.load(Ordering::Acquire) {
             let state = &mut *self.state();
             if state.reopening {
+                debug_assert_eq!(offset % BLOCK, 0);
                 for (block, page) in (offset / BLOCK..).zip(data.chunks(BLOCK as usize)) {
                     state.unwritten.insert(block, page.to_vec());
                 }
@@ -213,10 +229,8 @@ impl StoreFile {
             return self.file.sync_data(eventual);
         };
         state.last_header = Some(self.file.read(0, header.len())?);
-        state.header_in_doubt = true;
         self.file.write(0, &header)?;
         self.file.sync_data(eventual)?;
-        state.header_in_doubt = false;
         state.last_header = None;
         state.last_len = state.len;
         // Recovery left the file longer: only now does the header allow less.
@@ -229,16 +243,36 @@ impl StoreFile {
 
     fn set_len(&self, len: u64) -> io::Result<()> {
         let mut state = self.state();
-        // redb shortens the file after the commit that no longer needs the
-        // end, and a longer one may still have to shrink (see `sync`).
-        if !state.reopening && (len < state.len || len > self.file.len()?) {
-            self.file.set_len(len)?;
+        if !state.reopening {
+            if len < state.len {
+                // redb shortens the file after the commit that no longer needs
+                // the end: that commit is done, and a longer file is no harm.
+                unless_full(self.file.set_len(len))?;
+                state.last_len = state.last_len.min(len);
+            } else if len > self.file.len()? {
+                // Recovery may have left the file longer than redb knows.
+                self.file.set_len(len)?;
+            }
         }
         state.len = len;
-        if !state.reopening {
-            state.last_len = state.last_len.min(len);
-        }
         Ok(())
+    }
+}
+
+fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// Whether something that can be done without succeeded. Only a full disk may
+/// refuse it.
+fn unless_full(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if is_full(&e) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -313,8 +347,52 @@ mod tests {
         refusals: usize,
         /// Fail everything with an error that is not about space.
         broken: bool,
+        /// Become `broken` when something is refused for lack of space.
+        breaks_when_full: bool,
+        /// Panic in the first read after something was refused.
+        panics_when_full: bool,
+        /// Refuse to shorten the file, as a copy-on-write file system can.
+        refuse_to_shorten: bool,
+        /// Which dirty blocks a refused sync leaves out.
+        left_out: LeftOut,
+        /// If set, every state a power cut or a kill could leave, noted
+        /// whenever the file was synced or shortened.
+        crashes: Option<Vec<Vec<u8>>>,
         /// Keep a real file equal to `live`, for a process that is killed.
         mirror: Option<std::fs::File>,
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    enum LeftOut {
+        #[default]
+        Odd,
+        Even,
+        Nothing,
+    }
+
+    impl Disk {
+        fn refuse<T>(&mut self) -> io::Result<T> {
+            self.refusals += 1;
+            self.broken |= self.breaks_when_full;
+            Err(io::ErrorKind::StorageFull.into())
+        }
+
+        fn check(&self) -> io::Result<()> {
+            if self.broken {
+                return Err(io::Error::other("the disk is broken"));
+            }
+            Ok(())
+        }
+
+        fn note_crashes(&mut self) {
+            if let Some(crashes) = &mut self.crashes {
+                for image in [&self.live, &self.durable] {
+                    if !crashes.contains(image) {
+                        crashes.push(image.clone());
+                    }
+                }
+            }
+        }
     }
 
     impl SmallDisk {
@@ -332,8 +410,11 @@ mod tests {
 
         /// The disk after a power cut, with room to spare.
         fn after_power_cut(&self) -> Self {
+            Self::holding(self.lock().durable.clone())
+        }
+
+        fn holding(image: Vec<u8>) -> Self {
             let disk = Self::new(usize::MAX, false);
-            let image = self.lock().durable.clone();
             disk.lock().live = image.clone();
             disk.lock().durable = image;
             disk
@@ -357,11 +438,21 @@ mod tests {
 
         fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
             let offset = offset as usize;
-            Ok(self.lock().live[offset..offset + len].to_vec())
+            let mut disk = self.lock();
+            disk.check()?;
+            if disk.panics_when_full && disk.refusals > 0 {
+                disk.panics_when_full = false;
+                drop(disk);
+                panic!("the disk was full");
+            }
+            Ok(disk.live[offset..offset + len].to_vec())
         }
 
         fn set_len(&self, len: u64) -> io::Result<()> {
             let disk = &mut *self.lock();
+            if disk.refuse_to_shorten && (len as usize) < disk.live.len() {
+                return disk.refuse();
+            }
             disk.live.resize(len as usize, 0);
             disk.durable.truncate(len as usize);
             let blocks = (len as usize).div_ceil(BLOCK);
@@ -370,43 +461,44 @@ mod tests {
             if let Some(file) = &disk.mirror {
                 file.set_len(len)?;
             }
+            disk.note_crashes();
             Ok(())
         }
 
         fn sync_data(&self, _eventual: bool) -> io::Result<()> {
             let disk = &mut *self.lock();
-            if disk.broken {
-                return Err(io::Error::other("the disk is broken"));
-            }
+            disk.check()?;
             let full = disk.allocated.len() > disk.capacity;
             disk.durable.resize(disk.live.len(), 0);
             // A failed sync leaves some blocks out, and the next one does not
             // write them either.
             for (i, block) in std::mem::take(&mut disk.dirty).into_iter().enumerate() {
-                if !full || i % 2 == 0 {
+                let left_out = match disk.left_out {
+                    LeftOut::Odd => i % 2 == 1,
+                    LeftOut::Even => i % 2 == 0,
+                    LeftOut::Nothing => false,
+                };
+                if !full || !left_out {
                     let range = block * BLOCK..((block + 1) * BLOCK).min(disk.live.len());
                     disk.durable[range.clone()].copy_from_slice(&disk.live[range]);
                 }
             }
+            disk.note_crashes();
             if full {
-                disk.refusals += 1;
-                return Err(io::ErrorKind::StorageFull.into());
+                return disk.refuse();
             }
             Ok(())
         }
 
         fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
             let disk = &mut *self.lock();
-            if disk.broken {
-                return Err(io::Error::other("the disk is broken"));
-            }
+            disk.check()?;
             for (i, chunk) in data.chunks(BLOCK).enumerate() {
                 let start = offset as usize + i * BLOCK;
                 let block = start / BLOCK;
                 if !disk.allocated.contains(&block) {
                     if !disk.refuse_at_sync && disk.allocated.len() >= disk.capacity {
-                        disk.refusals += 1;
-                        return Err(io::ErrorKind::StorageFull.into());
+                        return disk.refuse();
                     }
                     disk.allocated.insert(block);
                 }
@@ -585,6 +677,43 @@ mod tests {
         }
     }
 
+    /// The recovery shortens the file in memory, the next write grows it to
+    /// less than the last commit needs and fails too. redb 2.6 always grows it
+    /// past that, but nothing promises so.
+    #[test]
+    fn growing_after_a_shrinking_recovery_keeps_the_last_commit() {
+        let disk = SmallDisk::new(usize::MAX, false);
+        let file = StoreFile::new(Box::new(disk.clone())).unwrap();
+        let blocks = |n: usize| (n * BLOCK) as u64;
+        file.set_len(blocks(40)).unwrap();
+        file.write(blocks(39), &[7; BLOCK]).unwrap();
+        file.write(0, b"header").unwrap();
+        file.sync(false).unwrap();
+
+        for _ in 0..2 {
+            file.restore_last_commit().unwrap();
+            file.set_len(blocks(10)).unwrap();
+            file.state().reopening = false;
+            file.set_len(blocks(20)).unwrap();
+        }
+        file.restore_last_commit().unwrap();
+        assert_eq!(file.state().len, blocks(40));
+        assert_eq!(file.read(blocks(39), BLOCK).unwrap(), [7; BLOCK]);
+    }
+
+    #[test]
+    fn a_recovered_page_past_the_end_of_the_file_is_read_back() {
+        let disk = SmallDisk::new(usize::MAX, false);
+        let file = StoreFile::new(Box::new(disk.clone())).unwrap();
+        file.set_len(4 * BLOCK as u64).unwrap();
+        file.restore_last_commit().unwrap();
+        file.set_len(9 * BLOCK as u64).unwrap();
+        let offset = 7 * BLOCK as u64;
+        file.write(offset, &[7; BLOCK]).unwrap();
+        assert_eq!(file.read(offset, BLOCK).unwrap(), [7; BLOCK]);
+        assert_eq!(file.read(offset + BLOCK as u64, BLOCK).unwrap(), [0; BLOCK]);
+    }
+
     #[tokio::test]
     async fn every_kind_of_write_fails_cleanly_on_a_full_disk() {
         let disk = SmallDisk::new(usize::MAX, false);
@@ -686,6 +815,150 @@ mod tests {
         assert!(error.to_string().contains("re-open"), "{error}");
         drop(db);
         assert_eq!(stored(&disk.open()).await, acknowledged);
+    }
+
+    /// The same when the disk breaks while the database goes back to its last
+    /// commit, even if it works again later.
+    #[tokio::test]
+    async fn an_io_error_while_recovering_keeps_the_database_closed() {
+        for refuse_at_sync in [false, true] {
+            let disk = SmallDisk::new(usize::MAX, refuse_at_sync);
+            let db = disk.open();
+            write(&db, 0).await.unwrap();
+            let acknowledged = stored(&db).await;
+            {
+                let mut disk = disk.lock();
+                disk.capacity = 0;
+                disk.breaks_when_full = true;
+            }
+            assert!(write(&db, 1).await.is_err());
+            {
+                let mut disk = disk.lock();
+                assert!(disk.broken);
+                disk.broken = false;
+                disk.breaks_when_full = false;
+                disk.capacity = usize::MAX;
+            }
+            pause_is_over(&db);
+            let error = db.info().await.unwrap_err();
+            assert!(error.to_string().contains("re-open"), "{error}");
+            let error = write(&db, 2).await.unwrap_err();
+            assert!(error.to_string().contains("re-open"), "{error}");
+            let after_cut = disk.after_power_cut().open();
+            assert_eq!(stored(&after_cut).await, acknowledged);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_recovering_is_recovered_from() {
+        let disk = SmallDisk::new(usize::MAX, false);
+        let db = disk.open();
+        write(&db, 0).await.unwrap();
+        let mut acknowledged = stored(&db).await;
+        {
+            let mut disk = disk.lock();
+            disk.capacity = 0;
+            disk.panics_when_full = true;
+        }
+        let error = write(&db, 1).await.unwrap_err();
+        assert!(error.to_string().contains("panic"), "{error}");
+        assert!(!disk.lock().panics_when_full);
+        assert_eq!(stored(&db).await, acknowledged);
+        pause_is_over(&db);
+        disk.lock().capacity = usize::MAX;
+        let results = write(&db, 1).await.unwrap();
+        acknowledged.extend(results.into_iter().map(|r| (r.id, r.rev.unwrap())));
+        assert_eq!(stored(&db).await, acknowledged);
+        let after_cut = disk.after_power_cut().open();
+        assert_eq!(stored(&after_cut).await, acknowledged);
+    }
+
+    /// Writes that grow and shrink the file while the disk refuses at random
+    /// moments. Whenever the power is cut or the program is killed, the file
+    /// opens and holds every acknowledged write, and of the refused ones at
+    /// most one that reached the disk although the sync failed.
+    #[tokio::test]
+    async fn random_failures_lose_nothing() {
+        /// Try a few hundred (in release) after changing this file.
+        const SEEDS: u64 = 3;
+        let mut failures = 0;
+        for seed in 1..=SEEDS {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = move |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 16) as usize % below
+            };
+            let disk = SmallDisk::new(usize::MAX, false);
+            let db = disk.open();
+            let mut acknowledged: BTreeMap<String, String> = BTreeMap::new();
+            // The documents there would be if a refused write was stored.
+            let mut refused: Vec<BTreeSet<String>> = Vec::new();
+            for step in 0..12 {
+                let case = format!("seed {seed}, step {step}");
+                {
+                    let mut disk = disk.lock();
+                    disk.capacity = match random(3) {
+                        0 => usize::MAX,
+                        1 => disk.allocated.len() + random(20),
+                        _ => 0,
+                    };
+                    disk.refuse_at_sync = random(2) == 0;
+                    disk.refuse_to_shorten = random(3) == 0;
+                    disk.left_out = [LeftOut::Odd, LeftOut::Even, LeftOut::Nothing][random(3)];
+                    disk.crashes = Some(Vec::new());
+                }
+                let before = acknowledged.clone();
+                let mut ids: BTreeSet<String> = before.keys().cloned().collect();
+                let done = if random(3) == 0 && !ids.is_empty() {
+                    let id = ids.iter().nth(random(ids.len())).unwrap().clone();
+                    ids.remove(&id);
+                    let rev = acknowledged[&id].clone();
+                    let purged = db.purge([(id.clone(), vec![rev])].into()).await;
+                    purged.map(|_| {
+                        acknowledged.remove(&id);
+                    })
+                } else {
+                    let size = [500, 20_000, 150_000, 500_000][random(4)];
+                    let id = format!("{step:03}");
+                    ids.insert(id.clone());
+                    let doc = document(id, 1 + random(size));
+                    let results = db.bulk_docs(vec![doc], BulkDocsOptions::new()).await;
+                    results.map(|results| {
+                        acknowledged.extend(results.into_iter().map(|r| (r.id, r.rev.unwrap())));
+                    })
+                };
+                if done.is_err() {
+                    failures += 1;
+                    pause_is_over(&db);
+                }
+                assert_eq!(stored(&db).await, acknowledged, "{case}");
+                refused.push(ids);
+                let crashes = disk.lock().crashes.take().unwrap();
+                // Once the caller knows, a refused write is gone for good,
+                // unless the disk refused to sync that too.
+                if db.shared.file.state().last_header.is_none() {
+                    let after_cut = disk.after_power_cut().open();
+                    assert_eq!(stored(&after_cut).await, acknowledged, "{case}");
+                }
+                for (i, image) in crashes.into_iter().enumerate() {
+                    let found = stored(&SmallDisk::holding(image).open()).await;
+                    if found != before && found != acknowledged {
+                        assert!(
+                            refused.iter().any(|ids| ids.iter().eq(found.keys())),
+                            "{case}, crash {i}: {:?}, acknowledged {:?}",
+                            found.keys(),
+                            acknowledged.keys()
+                        );
+                    }
+                }
+                if done.is_ok() {
+                    refused.clear();
+                }
+            }
+        }
+        assert!(failures > 0);
     }
 
     const CHILD_FILE: &str = "ROUCHDB_TEST_KILLED_FILE";
