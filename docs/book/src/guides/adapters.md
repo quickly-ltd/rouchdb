@@ -185,7 +185,7 @@ impl Adapter for MyAdapter {
 
     async fn destroy(&self) -> Result<()> { todo!() }
 
-    // close, purge, get_security, put_security have default implementations
+    // count_changes, close, purge, get_security, put_security have default implementations
     // Override them if your adapter needs custom behavior.
 }
 ```

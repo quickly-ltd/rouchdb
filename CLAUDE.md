@@ -68,7 +68,7 @@ rouchdb                     <- umbrella: Database struct + re-exports + Plugin t
 
 Central abstraction — all storage backends implement `Adapter` (async-trait based, `Send + Sync`). Three implementations: `MemoryAdapter`, `RedbAdapter`, `HttpAdapter`.
 
-Key methods: `get`, `bulk_docs`, `all_docs`, `changes`, `revs_diff`, `bulk_get`, `put_attachment`, `get_attachment`, `remove_attachment`, `get_local`, `put_local`, `remove_local`, `compact`, `destroy`, `purge`, `get_security`, `put_security`.
+Key methods: `get`, `bulk_docs`, `all_docs`, `changes`, `count_changes`, `revs_diff`, `bulk_get`, `put_attachment`, `get_attachment`, `remove_attachment`, `get_local`, `put_local`, `remove_local`, `compact`, `destroy`, `purge`, `get_security`, `put_security`.
 
 Critical distinction: `bulk_docs` has two modes via `BulkDocsOptions.new_edits`:
 - `true` (default) — normal writes, generates revisions, checks conflicts

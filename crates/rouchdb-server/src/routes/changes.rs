@@ -406,23 +406,13 @@ async fn pending(state: &AppState, opts: &ChangesOptions, batch: &ChangesRespons
         .results
         .last()
         .map_or(&batch.last_seq, |change| &change.seq);
-    let remaining = ChangesOptions {
-        since: if opts.descending {
-            Seq::zero()
-        } else {
-            last.clone()
-        },
-        ..Default::default()
+    let (since, before) = if opts.descending {
+        (Seq::zero(), Some(last.clone()))
+    } else {
+        (last.clone(), None)
     };
-    match state.db.changes(remaining).await {
-        Ok(rest) if opts.descending => rest
-            .results
-            .iter()
-            .filter(|change| change.seq.as_num() < last.as_num())
-            .count() as u64,
-        Ok(rest) => rest.results.len() as u64,
-        Err(_) => 0,
-    }
+    let adapter = state.db.adapter();
+    adapter.count_changes(since, before).await.unwrap_or(0)
 }
 
 async fn changes_response(state: AppState, req: ChangesRequest) -> Result<Response, AppError> {

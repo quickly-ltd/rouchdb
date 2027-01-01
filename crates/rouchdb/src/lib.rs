@@ -429,6 +429,10 @@ impl Adapter for PluginAdapter {
         self.inner.changes(opts).await
     }
 
+    async fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
+        self.inner.count_changes(since, before).await
+    }
+
     async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
         self.inner.revs_diff(revs).await
     }
@@ -3056,6 +3060,10 @@ mod tests {
             self.changes_opts.lock().unwrap().push(opts.clone());
             self.inner.changes(opts).await
         }
+        async fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
+            self.record("count_changes");
+            self.inner.count_changes(since, before).await
+        }
         async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
             self.record("revs_diff");
             self.inner.revs_diff(revs).await
@@ -3265,6 +3273,9 @@ mod tests {
                 .last_seq,
             Seq::Num(2)
         );
+        assert_eq!(pa.count_changes(Seq::zero(), None).await.unwrap(), 1);
+        let before = Some(Seq::Num(2));
+        assert_eq!(pa.count_changes(Seq::zero(), before).await.unwrap(), 0);
 
         pa.put_local("cp", serde_json::json!({"seq": 2}))
             .await
@@ -3305,6 +3316,8 @@ mod tests {
                 "get_security",
                 "all_docs",
                 "changes",
+                "count_changes",
+                "count_changes",
                 "put_local",
                 "remove_local",
                 "put_security",

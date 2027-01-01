@@ -71,6 +71,12 @@ pub trait Adapter: Send + Sync {
 
     // Methods with default implementations:
 
+    async fn count_changes(
+        &self,
+        since: Seq,
+        before: Option<Seq>,
+    ) -> Result<u64> { /* default: counts the results of `changes` */ }
+
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<ChangeNotice>> { None }
 
     async fn close(&self) -> Result<()> { Ok(()) }
@@ -159,6 +165,7 @@ This distinction is critical for correct replication behavior. When documents ar
 |--------|-----------|-------------|
 | `all_docs` | `async fn all_docs(&self, opts: AllDocsOptions) -> Result<AllDocsResponse>` | Query all documents, optionally filtered by key range. |
 | `changes` | `async fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse>` | Get changes since a given sequence number. |
+| `count_changes` | `async fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64>` | Count the changes after `since` and, if given, strictly before `before` (default: counts the results of `changes`). |
 
 **`all_docs` behavior contract:**
 
@@ -176,6 +183,8 @@ This distinction is critical for correct replication behavior. When documents ar
 - When `include_docs` is true, the full document body is included.
 - Supports `limit` to cap the number of results, `descending` for reverse order, and `doc_ids` to filter by specific document IDs.
 - The `last_seq` in the response can be passed as `since` in the next call for incremental polling.
+
+**`count_changes` (optional):** the number of results an unfiltered, unlimited `changes` returns for the range; 0 for an empty or inverted one. `rouchdb-server` calls it for the `pending` of every full `_changes` page. The default reads the whole feed after `since`, so reading a large feed page by page is quadratic: override it if your storage can count sequences without loading documents (the memory and redb adapters do; the HTTP adapter uses the default). An adapter that wraps another one should forward it.
 
 **`subscribe` (optional):** an adapter that can announce its changes returns a `tokio::sync::broadcast::Receiver<ChangeNotice>` and sends one `ChangeNotice::new(seq, doc_id)` per changed document once the write is committed (visible to readers); local documents are not announced. The default returns `None`. Live changes streams and live replication wait on these notices and poll `changes` only for adapters without them. The memory and redb adapters implement it; the HTTP adapter does not. Notices are wake-ups: a subscriber that lags (`RecvError::Lagged`) re-reads the changes feed from its last sequence. An adapter that implements it must also send `ChangeNotice::reset()` (`reset: true`) once `destroy` has emptied the database and renewed its `id`: live replication listens for it on both peers, so a target destroyed while the source is idle is refilled. Adapters without notices have their `id` compared every `poll_interval` instead.
 

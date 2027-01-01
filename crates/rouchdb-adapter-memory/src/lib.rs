@@ -580,6 +580,17 @@ impl Adapter for MemoryAdapter {
         Ok(ChangesResponse::new(results, last_seq))
     }
 
+    async fn count_changes(&self, since: Seq, before: Option<Seq>) -> Result<u64> {
+        let inner = self.inner.read().await;
+        let start = since.as_num().saturating_add(1);
+        Ok(match before.map(|seq| seq.as_num()) {
+            // `BTreeMap::range` panics on an inverted range.
+            Some(end) if end <= start => 0,
+            Some(end) => inner.changes.range(start..end).count(),
+            None => inner.changes.range(start..).count(),
+        } as u64)
+    }
+
     async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
         let inner = self.inner.read().await;
         let mut results = HashMap::new();
