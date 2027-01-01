@@ -258,6 +258,11 @@ async fn fetch(
     opts: &ChangesOptions,
     design_only: bool,
 ) -> Result<ChangesResponse, RouchError> {
+    // `limit=0` is no change whatever the filter, and the feed stays where it
+    // stands: there is no last returned change to take `last_seq` from.
+    if opts.limit == Some(0) {
+        return state.db.changes(opts.clone()).await;
+    }
     if let (Some(index), Some(selector), Seq::Num(since), false, None) = (
         &state.selector_index,
         &opts.selector,

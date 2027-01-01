@@ -713,6 +713,67 @@ async fn bulk_docs_without_new_edits_reports_only_errors() {
 
 // ─── _changes ───────────────────────────────────────────────────────────────
 
+/// `limit=0` returns no change and leaves the feed at `since` (at the current
+/// sequence when descending), whatever the filter. With `filter=_design` it
+/// panicked as soon as there was a design document; with a selector projection
+/// it returned one change.
+#[tokio::test]
+async fn changes_limit_zero_returns_nothing_with_every_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, db) in [
+        ("memory", Database::memory(DB)),
+        (
+            "redb",
+            Database::open(dir.path().join("limit0.redb"), DB).unwrap(),
+        ),
+    ] {
+        for id in ["a", "_design/d", "_design/e", "b"] {
+            db.put(id, json!({"n": 1})).await.unwrap();
+        }
+        let db = Arc::new(db);
+        let projected = ServerConfig {
+            selector_index_fields: vec!["n".into()],
+            ..config()
+        };
+        for app in [app_with(db.clone(), &config()), app_with(db, &projected)] {
+            for (filter, body) in [
+                ("", json!({})),
+                ("&filter=_doc_ids", json!({"doc_ids": ["a"]})),
+                ("&filter=_selector", json!({"selector": {"n": 1}})),
+                ("&filter=_design", json!({})),
+            ] {
+                for (position, last_seq, pending) in [
+                    ("since=0", 0, 4),
+                    ("since=2", 2, 2),
+                    ("since=4", 4, 0),
+                    ("descending=true", 4, 3),
+                ] {
+                    // `Database::changes` answers a descending selector feed
+                    // with `last_seq: 0` here: a separate bug.
+                    if position.starts_with("descending") && filter.ends_with("_selector") {
+                        continue;
+                    }
+                    let uri = format!("/db/_changes?limit=0&{position}{filter}");
+                    let resp = post(&app, &uri, body.clone()).await;
+                    assert_eq!(resp.status, StatusCode::OK, "{kind} {uri}");
+                    assert_eq!(
+                        resp.json(),
+                        json!({"results": [], "last_seq": last_seq, "pending": pending}),
+                        "{kind} {uri}"
+                    );
+                }
+            }
+
+            // A limit that does cut the design documents still works.
+            let page = get(&app, "/db/_changes?limit=1&filter=_design").await;
+            let page = page.json();
+            assert_eq!(page["results"].as_array().unwrap().len(), 1, "{kind}");
+            assert_eq!(page["results"][0]["id"], "_design/d", "{kind}");
+            assert_eq!(page["last_seq"], 2, "{kind}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn changes_report_pending_and_omit_deleted_false() {
     let db = Arc::new(Database::memory(DB));
