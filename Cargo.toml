@@ -25,6 +25,5 @@ rust-version = "1.88"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/rubylab-app/rouchdb"
-homepage = "https://github.com/rubylab-app/rouchdb"
 keywords = ["database", "couchdb", "pouchdb", "replication", "local-first"]
 categories = ["database", "data-structures"]
